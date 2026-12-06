@@ -8,9 +8,11 @@
 //! 4. `Octahedron`     : task + mesh + fragment pipeline (`draw_mesh_tasks(1, 1, 1)`); the task
 //!                       shader emits one 64-triangle mesh workgroup per 64 leaves.
 //!
-//! **CBT 2024** ([`Tessellation::Bisector2024`], step 2: no subdivision yet), per frame:
-//! 1. `CBT::reduce` then `CBT::update` on the bisector pool ([`BisectorPool`]).
-//! 2. `Octahedron`: same pipeline, one triangle per active slot of the pool.
+//! **CBT 2024** ([`Tessellation::Bisector2024`], step 3: split only), per frame:
+//! 1. `Bisectors::clear`: clears the split requests of the [`BisectorPool`].
+//! 2. [`Settings::split_rounds`] times: `Bisectors::classify` (screen area), then a split round
+//!    (propagate, decide, allocate, link, CBT reduction) and the CBT update (slot cache).
+//! 3. `Octahedron`: same pipeline, one triangle per active slot of the pool.
 //!
 //! Like the C++ version this requires mesh shaders and fragment barycentrics, i.e. the
 //! `EXPERIMENTAL_MESH_SHADER` and `SHADER_BARYCENTRICS` wgpu features on the Vulkan backend
@@ -54,6 +56,7 @@ const SHADER_CBT_DISPATCHER: &str = include_str!("../shaders/cbt_dispatcher.wgsl
 const SHADER_CBT_SPLIT: &str = include_str!("../shaders/cbt_split.wgsl");
 const SHADER_OCTAHEDRON_RENDER: &str = include_str!("../shaders/octahedron_render.wgsl");
 const SHADER_OCTAHEDRON_RENDER_LEB: &str = include_str!("../shaders/octahedron_render_leb.wgsl");
+const SHADER_BISECTOR_CLASSIFY: &str = include_str!("../shaders/bisector_classify.wgsl");
 const SHADER_OCTAHEDRON_RENDER_BISECTOR: &str = include_str!("../shaders/octahedron_render_bisector.wgsl");
 
 // ---------------------------------------------------------------------------------------------
@@ -129,6 +132,8 @@ pub struct Settings {
     pub step_requested: bool,
     pub split_enabled: bool,
     pub merge_enabled: bool,
+    /// CBT 2024: split rounds per frame. A round splits one level of the requested diamonds.
+    pub split_rounds: u32,
 }
 
 impl Default for Settings {
@@ -146,6 +151,7 @@ impl Default for Settings {
             step_requested: false,
             split_enabled: true,
             merge_enabled: true,
+            split_rounds: 4,
         }
     }
 }
@@ -182,6 +188,8 @@ pub struct Renderer {
     bisector_pool: BisectorPool,
     bisector_pipeline: wgpu::RenderPipeline,
     bisector_bind_group: wgpu::BindGroup,
+    classify_pipeline: wgpu::ComputePipeline,
+    classify_bind_group: wgpu::BindGroup,
     cbt_dispatcher_pipeline: wgpu::ComputePipeline,
     cbt_dispatcher_bind_group: wgpu::BindGroup,
     cbt_split_pipeline: wgpu::ComputePipeline,
@@ -301,6 +309,12 @@ impl Renderer {
             &[&render_parts[..], &[SHADER_CBT, SHADER_BISECTOR, SHADER_OCTAHEDRON_RENDER_BISECTOR]].concat(),
             &format!("{mesh_defines}\n{}", bisector_pool.defines()),
         );
+        let classify_module = create_shader(
+            &device,
+            "bisector-classify",
+            &[SHADER_COMMON, SHADER_LEB, SHADER_OCTAHEDRON, SHADER_CBT, SHADER_CBT_LEB, SHADER_BISECTOR, SHADER_BISECTOR_CLASSIFY],
+            &bisector_pool.defines(),
+        );
         let dispatcher_module = create_shader(
             &device,
             "cbt-dispatcher",
@@ -387,6 +401,18 @@ impl Renderer {
                 (S::MESH, storage_binding(true)),             // BaseMesh
             ],
         );
+        let classify_layout = bind_group_layout(
+            &device,
+            "BisectorClassifyLayout",
+            &[
+                (S::COMPUTE, uniform_binding(false)), // cbtUBO
+                (S::COMPUTE, storage_binding(true)),  // CbtHeap
+                (S::COMPUTE, storage_binding(true)),  // CbtSlots
+                (S::COMPUTE, storage_binding(true)),  // Bisectors
+                (S::COMPUTE, storage_binding(true)),  // BaseMesh
+                (S::COMPUTE, storage_binding(false)), // Commands
+            ],
+        );
         let cbt_layout = bind_group_layout(
             &device,
             "CbtLayout",
@@ -415,6 +441,8 @@ impl Renderer {
         };
         let cbt_dispatcher_pipeline = compute_pipeline("CBTDispatcher", &dispatcher_layout, &dispatcher_module, "cbt_dispatcher");
         let cbt_split_pipeline = compute_pipeline("CBTSplit", &cbt_layout, &split_module, "cbt_split_and_merge");
+        let classify_pipeline =
+            compute_pipeline("BisectorClassify", &classify_layout, &classify_module, "bisector_classify");
         let cbt_merge_pipeline = compute_pipeline("CBTMerge", &cbt_layout, &merge_module, "cbt_split_and_merge");
 
         // ------------------------------------------------------------------ Bind groups
@@ -441,6 +469,19 @@ impl Renderer {
                 bisector_pool.cbt().slots().as_entire_binding(),
                 bisector_pool.bisectors().as_entire_binding(),
                 bisector_pool.base_mesh().as_entire_binding(),
+            ],
+        );
+        let classify_bind_group = bind_group(
+            &device,
+            "BisectorClassifySet",
+            &classify_layout,
+            &[
+                cbt_uniform_buffer.as_entire_binding(),
+                bisector_pool.cbt().heap().as_entire_binding(),
+                bisector_pool.cbt().slots().as_entire_binding(),
+                bisector_pool.bisectors().as_entire_binding(),
+                bisector_pool.base_mesh().as_entire_binding(),
+                bisector_pool.commands().as_entire_binding(),
             ],
         );
         let cbt_bind_group = bind_group(
@@ -471,6 +512,8 @@ impl Renderer {
             bisector_pool,
             bisector_pipeline,
             bisector_bind_group,
+            classify_pipeline,
+            classify_bind_group,
             cbt_dispatcher_pipeline,
             cbt_dispatcher_bind_group,
             cbt_split_pipeline,
@@ -587,7 +630,7 @@ impl Renderer {
         let start_readback = !self.readback_pending;
         match settings.tessellation {
             Tessellation::Leb2020 => self.encode_leb_2020(&mut encoder, settings, start_readback),
-            Tessellation::Bisector2024 => self.encode_bisector_2024(&mut encoder, start_readback),
+            Tessellation::Bisector2024 => self.encode_bisector_2024(&mut encoder, settings, start_readback),
         }
 
         // ---------------------------------------------------------------- Octahedron
@@ -701,19 +744,36 @@ impl Renderer {
         }
     }
 
-    /// CBT 2024: no subdivision yet (step 2), only the per-frame pool maintenance: reduction,
-    /// then the slot cache the mesh shader reads. The leaf count readback is the allocator's
-    /// active count.
-    fn encode_bisector_2024(&mut self, encoder: &mut wgpu::CommandEncoder, start_readback: bool) {
-        let cbt = self.bisector_pool.cbt();
-        cbt.encode_reduction(&mut encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("Bisectors::reduce"),
-            timestamp_writes: None,
-        }));
-        cbt.encode_update(&mut encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("Bisectors::update"),
-            timestamp_writes: None,
-        }));
+    /// CBT 2024: split rounds (no merge yet, step 3). The leaf count readback is the
+    /// allocator's active count.
+    fn encode_bisector_2024(&mut self, encoder: &mut wgpu::CommandEncoder, settings: &mut Settings, start_readback: bool) {
+        let pool = &self.bisector_pool;
+        let debug_run = !settings.step_by_step || settings.step_requested;
+        settings.step_requested = false;
+        if debug_run && settings.split_enabled {
+            pool.encode_clear_commands(&mut encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Bisectors::clear"),
+                timestamp_writes: None,
+            }));
+            for _ in 0..settings.split_rounds {
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("Bisectors::split"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.classify_pipeline);
+                    pass.set_bind_group(0, &self.classify_bind_group, &[]);
+                    pass.dispatch_workgroups_indirect(pool.cbt().active_dispatch_args(), 0);
+                    pool.encode_split_round(&mut pass);
+                }
+                // Own pass: writes the indirect arguments of the next round.
+                pool.cbt().encode_update(&mut encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("Bisectors::update"),
+                    timestamp_writes: None,
+                }));
+            }
+        }
+        let cbt = pool.cbt();
         if start_readback {
             // CbtAllocator::active_count
             encoder.copy_buffer_to_buffer(cbt.allocator(), 8, &self.readback_staging_buffer, 0, 4);

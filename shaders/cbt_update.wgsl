@@ -9,8 +9,6 @@
 // so they can write bits concurrently.
 
 const CBT_UPDATE_GROUP_SIZE: u32 = 256u;
-// Workgroup size of the kernels dispatched with `u_active_dispatch` (one thread per active slot).
-const CBT_ACTIVE_GROUP_SIZE: u32 = 64u;
 
 @group(0) @binding(0) var<storage, read> u_heap: array<u32>;
 @group(0) @binding(1) var<storage, read_write> u_slots: array<u32>;

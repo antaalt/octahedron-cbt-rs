@@ -140,7 +140,10 @@ fn settings_window(ctx: &egui::Context, settings: &mut Settings, stats: &FrameSt
         ui.separator();
         ui.label("Tessellation");
         ui.radio_value(&mut settings.tessellation, Tessellation::Leb2020, "CBT 2020 (square LEB)");
-        ui.radio_value(&mut settings.tessellation, Tessellation::Bisector2024, "CBT 2024 (bisectors, no subdivision yet)");
+        ui.radio_value(&mut settings.tessellation, Tessellation::Bisector2024, "CBT 2024 (bisectors, split only)");
+        if settings.tessellation == Tessellation::Bisector2024 {
+            ui.add(egui::Slider::new(&mut settings.split_rounds, 1..=16).text("Split rounds per frame"));
+        }
 
         ui.separator();
         ui.label(format!("Triangle count {}", stats.triangle_count));

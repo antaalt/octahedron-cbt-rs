@@ -4,9 +4,14 @@
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::cbt::Cbt;
+use crate::cbt::{Cbt, SHADER_CBT, SHADER_CBT_ALLOCATOR};
+use crate::gpu;
 
 pub const SHADER_BISECTOR: &str = include_str!("../shaders/bisector.wgsl");
+const SHADER_BISECTOR_SPLIT: &str = include_str!("../shaders/bisector_split.wgsl");
+
+/// Command bits of [`BisectorPool::commands`] (bisector.wgsl).
+pub const BISECTOR_REQUEST_SPLIT: u32 = 1;
 
 /// No neighbor (mesh boundary).
 pub const BISECTOR_NONE: u32 = u32::MAX;
@@ -116,12 +121,29 @@ impl BaseMesh {
     }
 }
 
-/// The bisectors of a base mesh in a CBT-managed pool.
+/// The bisectors of a base mesh in a CBT-managed pool, and their conforming split.
+///
+/// Per frame (see bisector_split.wgsl):
+/// ```text
+/// pass     encode_clear_commands
+/// repeat   pass: <classification: sets BISECTOR_REQUEST_SPLIT in commands()>
+///               encode_split_round   (propagate, decide, allocate, link, CBT reduction)
+///          pass: cbt().encode_update
+/// ```
 pub struct BisectorPool {
     cbt: Cbt,
     bisectors: wgpu::Buffer,
     base_mesh: wgpu::Buffer,
+    commands: wgpu::Buffer,
+    children: wgpu::Buffer,
     base_depth: u32,
+
+    split_bind_group: wgpu::BindGroup,
+    clear_commands_pipeline: wgpu::ComputePipeline,
+    propagate_pipeline: wgpu::ComputePipeline,
+    decide_pipeline: wgpu::ComputePipeline,
+    allocate_pipeline: wgpu::ComputePipeline,
+    link_pipeline: wgpu::ComputePipeline,
 }
 
 impl BisectorPool {
@@ -164,7 +186,100 @@ impl BisectorPool {
                 usage: wgpu::BufferUsages::STORAGE,
             })
         };
-        Self { cbt, bisectors, base_mesh, base_depth: mesh.depth() }
+        let per_slot = |name: &str, size: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("{label}::{name}")),
+                size: cbt.capacity() as u64 * size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        };
+        let commands = per_slot("commands", 4);
+        let children = per_slot("children", 8);
+
+        // ------------------------------------------------------------------ Split kernels
+        let base_depth = mesh.depth();
+        let defines = format!("{}\nconst BISECTOR_BASE_DEPTH: u32 = {base_depth}u;", cbt.defines());
+        let module = gpu::create_shader(
+            device,
+            "bisector-split",
+            &[SHADER_CBT, SHADER_CBT_ALLOCATOR, SHADER_BISECTOR, SHADER_BISECTOR_SPLIT],
+            &defines,
+        );
+        let layout = gpu::bind_group_layout(
+            device,
+            "BisectorSplitLayout",
+            &[
+                (wgpu::ShaderStages::COMPUTE, gpu::storage_binding(false)), // heap
+                (wgpu::ShaderStages::COMPUTE, gpu::storage_binding(true)),  // slots
+                (wgpu::ShaderStages::COMPUTE, gpu::storage_binding(false)), // allocator
+                (wgpu::ShaderStages::COMPUTE, gpu::storage_binding(false)), // bisectors
+                (wgpu::ShaderStages::COMPUTE, gpu::storage_binding(false)), // commands
+                (wgpu::ShaderStages::COMPUTE, gpu::storage_binding(false)), // children
+            ],
+        );
+        let split_bind_group = gpu::bind_group(
+            device,
+            "BisectorSplitSet",
+            &layout,
+            &[
+                cbt.heap().as_entire_binding(),
+                cbt.slots().as_entire_binding(),
+                cbt.allocator().as_entire_binding(),
+                bisectors.as_entire_binding(),
+                commands.as_entire_binding(),
+                children.as_entire_binding(),
+            ],
+        );
+        let pipeline = |entry: &str| gpu::compute_pipeline(device, entry, &layout, &module, entry);
+
+        let pool = Self {
+            clear_commands_pipeline: pipeline("bisector_clear_commands"),
+            propagate_pipeline: pipeline("bisector_propagate"),
+            decide_pipeline: pipeline("bisector_decide"),
+            allocate_pipeline: pipeline("bisector_allocate"),
+            link_pipeline: pipeline("bisector_link"),
+            split_bind_group,
+            cbt,
+            bisectors,
+            base_mesh,
+            commands,
+            children,
+            base_depth,
+        };
+
+        // Initial tree counts and slot cache, so that the first frame sees the base mesh.
+        let mut encoder = device.create_command_encoder(&Default::default());
+        pool.cbt.encode_reduction(&mut encoder.begin_compute_pass(&Default::default()));
+        pool.cbt.encode_update(&mut encoder.begin_compute_pass(&Default::default()));
+        queue.submit([encoder.finish()]);
+        pool
+    }
+
+    /// Per-slot `atomic<u32>` command bits (BISECTOR_REQUEST_SPLIT...), indexed by slot.
+    pub fn commands(&self) -> &wgpu::Buffer {
+        &self.commands
+    }
+
+    /// Clears the commands of the active slots. Once per frame, before the split rounds: the
+    /// requests then accumulate over the rounds of the frame (propagated ones included).
+    pub fn encode_clear_commands(&self, pass: &mut wgpu::ComputePass) {
+        pass.set_bind_group(0, &self.split_bind_group, &[]);
+        pass.set_pipeline(&self.clear_commands_pipeline);
+        pass.dispatch_workgroups_indirect(self.cbt.active_dispatch_args(), 0);
+    }
+
+    /// One split round over the requests in [`BisectorPool::commands`], then the CBT reduction.
+    /// Encode `cbt().encode_update` in the next pass before another round or the rendering.
+    pub fn encode_split_round(&self, pass: &mut wgpu::ComputePass) {
+        pass.push_debug_group("Bisectors::split");
+        pass.set_bind_group(0, &self.split_bind_group, &[]);
+        for pipeline in [&self.propagate_pipeline, &self.decide_pipeline, &self.allocate_pipeline, &self.link_pipeline] {
+            pass.set_pipeline(pipeline);
+            pass.dispatch_workgroups_indirect(self.cbt.active_dispatch_args(), 0);
+        }
+        pass.pop_debug_group();
+        self.cbt.encode_reduction(pass);
     }
 
     pub fn cbt(&self) -> &Cbt {
@@ -183,7 +298,11 @@ impl BisectorPool {
 
     /// GPU memory of the pool (CBT, slot cache and bisectors), in bytes.
     pub fn memory_size(&self) -> u64 {
-        self.cbt.memory_size() + self.bisectors.size() + self.base_mesh.size()
+        self.cbt.memory_size()
+            + self.bisectors.size()
+            + self.base_mesh.size()
+            + self.commands.size()
+            + self.children.size()
     }
 
     /// WGSL constants for modules including cbt.wgsl and bisector.wgsl.
@@ -194,6 +313,13 @@ impl BisectorPool {
 
 /// CPU reference of `bisector_decode_triangle` (bisector.wgsl), in f64.
 pub fn decode_triangle(base: &UvTriangle, base_depth: u32, heap_id: u64) -> [[f64; 2]; 3] {
+    let [v0, v1, v2] = decode_bisection_frame(base, base_depth, heap_id);
+    if (63 - heap_id.leading_zeros() - base_depth) % 2 == 1 { [v2, v1, v0] } else { [v0, v1, v2] }
+}
+
+/// The bisector's vertices *before* the winding fix-up: the frame its neighbor slots refer to
+/// (prev: (v0, v1), next: (v1, v2), twin: (v2, v0)).
+pub fn decode_bisection_frame(base: &UvTriangle, base_depth: u32, heap_id: u64) -> [[f64; 2]; 3] {
     let depth = 63 - heap_id.leading_zeros() - base_depth;
     let f = |v: [f32; 2]| [v[0] as f64, v[1] as f64];
     let (mut v0, mut v1, mut v2) = (f(base.v[0]), f(base.v[1]), f(base.v[2]));
@@ -205,7 +331,7 @@ pub fn decode_triangle(base: &UvTriangle, base_depth: u32, heap_id: u64) -> [[f6
             (v0, v1) = (v1, m);
         }
     }
-    if depth % 2 == 1 { [v2, v1, v0] } else { [v0, v1, v2] }
+    [v0, v1, v2]
 }
 
 #[cfg(test)]

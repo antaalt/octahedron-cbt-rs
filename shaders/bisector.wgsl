@@ -20,6 +20,12 @@
 
 const BISECTOR_NONE: u32 = 0xFFFFFFFFu;
 
+// Per-slot command bits (`BisectorPool::commands`, bisector_split.wgsl).
+// The classification asks for a split.
+const BISECTOR_REQUEST_SPLIT: u32 = 1u;
+// Split in the current round (set for both halves of a diamond).
+const BISECTOR_SPLIT: u32 = 2u;
+
 struct Bisector {
     heap_id: vec2<u32>,
     next: u32,
@@ -50,6 +56,11 @@ fn heap_id_bit(heap_id: vec2<u32>, bit: u32) -> u32 {
         return (heap_id.y >> (bit - 32u)) & 1u;
     }
     return (heap_id.x >> bit) & 1u;
+}
+
+// 2 * heap_id (the heap ID of the first child).
+fn heap_id_shift_left(heap_id: vec2<u32>) -> vec2<u32> {
+    return vec2<u32>(heap_id.x << 1u, (heap_id.y << 1u) | (heap_id.x >> 31u));
 }
 
 fn heap_id_shift_right(heap_id: vec2<u32>, count: u32) -> vec2<u32> {

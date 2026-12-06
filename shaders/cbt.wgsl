@@ -32,6 +32,9 @@ struct CbtAllocator {
 };
 
 const CBT_MAX_WORKGROUPS_PER_DIMENSION: u32 = 65535u;
+// Workgroup size of the kernels dispatched with `Cbt::active_dispatch_args` (one thread per
+// active slot), `cbt::ACTIVE_GROUP_SIZE` on the Rust side.
+const CBT_ACTIVE_GROUP_SIZE: u32 = 64u;
 
 // Number of slots (leaves) of the tree.
 fn cbt_capacity() -> u32 {

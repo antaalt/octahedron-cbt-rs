@@ -224,3 +224,194 @@ fn pool_starts_with_the_base_mesh() {
     }
     assert!(pool.memory_size() > 0);
 }
+
+// ---------------------------------------------------------------------------- Split
+
+struct PoolState {
+    active: Vec<u32>,
+    bisectors: Vec<Bisector>,
+}
+
+fn read_pool(gpu: &crate::test_gpu::Gpu, pool: &BisectorPool) -> PoolState {
+    let capacity = pool.cbt().capacity() as usize;
+    let heap = gpu.read_u32(pool.cbt().heap());
+    let active: Vec<u32> = (0..capacity as u32).filter(|&s| heap[capacity + s as usize] == 1).collect();
+    assert_eq!(heap[1] as usize, active.len(), "root count after the round's reduction");
+    let raw = gpu.read_u32(pool.bisectors());
+    PoolState { active, bisectors: bytemuck::cast_slice(&raw).to_vec() }
+}
+
+/// Checks that the active bisectors form a conforming triangulation of the octahedron.
+fn check_conforming(mesh: &BaseMesh, state: &PoolState) {
+    let d0 = mesh.depth();
+    let is_active = |s: u32| state.active.binary_search(&s).is_ok();
+    let frame = |s: u32| {
+        let heap_id = state.bisectors[s as usize].heap_id();
+        let base = (heap_id >> (63 - heap_id.leading_zeros() - d0)) - (1 << d0);
+        decode_bisection_frame(&mesh.triangles[base as usize], d0, heap_id)
+    };
+    let segment = |t: [[f64; 2]; 3], edge: usize| {
+        let (a, b) = [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])][edge];
+        (octahedron_position(a), octahedron_position(b))
+    };
+    let same = |p: [f64; 3], q: [f64; 3]| (0..3).all(|k| (p[k] - q[k]).abs() < 1e-12);
+
+    let mut heap_ids: Vec<u64> = state.active.iter().map(|&s| state.bisectors[s as usize].heap_id()).collect();
+    heap_ids.sort_unstable();
+    heap_ids.dedup();
+    assert_eq!(heap_ids.len(), state.active.len(), "heap IDs are unique");
+
+    let mut total_area = 0.0;
+    for &slot in &state.active {
+        let b = state.bisectors[slot as usize];
+        let heap_id = b.heap_id();
+        let base = (heap_id >> (63 - heap_id.leading_zeros() - d0)) - (1 << d0);
+        let t = decode_triangle(&mesh.triangles[base as usize], d0, heap_id);
+        let area = signed_area2(&t) / 2.0;
+        assert!(area > 0.0, "slot {slot} (heap ID {heap_id}) keeps the counter-clockwise winding");
+        total_area += area;
+
+        let own = frame(slot);
+        for (edge, &n) in [b.prev, b.next, b.twin].iter().enumerate() {
+            assert!(n != BISECTOR_NONE && is_active(n), "slot {slot}: neighbor {n} must be an active bisector");
+            let nb = state.bisectors[n as usize];
+            let back: Vec<usize> =
+                [nb.prev, nb.next, nb.twin].iter().enumerate().filter(|(_, k)| **k == slot).map(|(e, _)| e).collect();
+            assert_eq!(back.len(), 1, "slot {n} must point back to slot {slot} exactly once");
+            let (a, b) = segment(own, edge);
+            let (c, d) = segment(frame(n), back[0]);
+            assert!(
+                (same(a, c) && same(b, d)) || (same(a, d) && same(b, c)),
+                "slots {slot} and {n} must share a whole edge (no T-junction)"
+            );
+        }
+    }
+    assert!((total_area - 1.0).abs() < 1e-9, "the bisectors tile the UV square: {total_area}");
+}
+
+/// Replaces the commands: BISECTOR_REQUEST_SPLIT on `requests`, 0 elsewhere.
+fn request_splits(gpu: &crate::test_gpu::Gpu, pool: &BisectorPool, requests: &[u32]) {
+    let mut commands = vec![0u32; pool.cbt().capacity() as usize];
+    for &s in requests {
+        commands[s as usize] = BISECTOR_REQUEST_SPLIT;
+    }
+    gpu.queue.write_buffer(pool.commands(), 0, bytemuck::cast_slice(&commands));
+}
+
+fn split_rounds(gpu: &crate::test_gpu::Gpu, pool: &BisectorPool, rounds: u32) {
+    gpu.submit(|encoder| {
+        for _ in 0..rounds {
+            pool.encode_split_round(&mut encoder.begin_compute_pass(&Default::default()));
+            pool.cbt().encode_update(&mut encoder.begin_compute_pass(&Default::default()));
+        }
+    });
+}
+
+#[test]
+fn split_one_face_splits_its_diamond() {
+    let Some(gpu) = gpu() else { return };
+    let mesh = BaseMesh::octahedron();
+    let pool = BisectorPool::new(&gpu.device, &gpu.queue, "test", 8, &mesh);
+    request_splits(&gpu, &pool, &[0]);
+    split_rounds(&gpu, &pool, 1);
+    let state = read_pool(&gpu, &pool);
+    // Face 0 and its twin, face 4, are each replaced by 2 children.
+    assert_eq!(state.active.len(), 10);
+    assert!(!state.active.contains(&0) && !state.active.contains(&4));
+    check_conforming(&mesh, &state);
+}
+
+/// Random requests, including on bisectors whose twin is coarser: the requests propagate down
+/// the chain of twins, one level per round, until every requested bisector is split.
+#[test]
+fn random_splits_stay_conforming() {
+    let Some(gpu) = gpu() else { return };
+    let mesh = BaseMesh::octahedron();
+    // Large enough to never fill: a failed reservation would legitimately skip splits.
+    let pool = BisectorPool::new(&gpu.device, &gpu.queue, "test", 16, &mesh);
+    let mut rng = 0x2545_F491u32;
+    let mut random = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        rng
+    };
+    let mut state = read_pool(&gpu, &pool);
+    for iteration in 0..24 {
+        let percent = if iteration < 6 { 60 } else { 8 };
+        let requests: Vec<u32> = state.active.iter().copied().filter(|_| random() % 100 < percent).collect();
+        let requested_ids: Vec<u64> = requests.iter().map(|&s| state.bisectors[s as usize].heap_id()).collect();
+        request_splits(&gpu, &pool, &requests);
+        // Chains are at most as long as the depth: enough rounds to resolve them all.
+        split_rounds(&gpu, &pool, 2 * 24);
+        let previous = state.active.len();
+        state = read_pool(&gpu, &pool);
+        check_conforming(&mesh, &state);
+        assert!(state.active.len() >= previous + requests.len(), "iteration {iteration}: every split adds a bisector");
+        // Every requested bisector was split: its heap ID is gone (slots may be reused).
+        let ids: std::collections::HashSet<u64> =
+            state.active.iter().map(|&s| state.bisectors[s as usize].heap_id()).collect();
+        let missing: Vec<&u64> = requested_ids.iter().filter(|h| ids.contains(h)).collect();
+        let allocator = gpu.read_u32(pool.cbt().allocator());
+        assert!(
+            missing.is_empty(),
+            "iteration {iteration}: requested splits missing {missing:?} ({} active, {} requested, free {})",
+            state.active.len(),
+            requests.len(),
+            allocator[1] as i32
+        );
+    }
+    assert!(state.active.len() > 2000, "{} bisectors", state.active.len());
+}
+
+/// When the pool is full the reservation fails: splits stop, nothing is over-allocated and the
+/// triangulation stays conforming.
+#[test]
+fn split_stops_when_pool_is_full() {
+    let Some(gpu) = gpu() else { return };
+    let mesh = BaseMesh::octahedron();
+    let pool = BisectorPool::new(&gpu.device, &gpu.queue, "test", 7, &mesh);
+    let mut state = read_pool(&gpu, &pool);
+    for _ in 0..12 {
+        request_splits(&gpu, &pool, &state.active);
+        split_rounds(&gpu, &pool, 4);
+        state = read_pool(&gpu, &pool);
+        check_conforming(&mesh, &state);
+        let allocator = gpu.read_u32(pool.cbt().allocator());
+        assert_eq!(allocator[2] as usize, state.active.len());
+        assert!(allocator[1] as i32 >= 0);
+    }
+    assert!(state.active.len() > 120 && state.active.len() <= 128, "{} bisectors", state.active.len());
+}
+
+/// A bisector whose twin is coarser forwards its request: the twin's diamond splits in the
+/// first round, the requester in the second.
+#[test]
+fn split_propagates_to_coarser_twin() {
+    let Some(gpu) = gpu() else { return };
+    let mesh = BaseMesh::octahedron();
+    let pool = BisectorPool::new(&gpu.device, &gpu.queue, "test", 8, &mesh);
+    request_splits(&gpu, &pool, &[0]);
+    split_rounds(&gpu, &pool, 1);
+    let state = read_pool(&gpu, &pool);
+    // Child 0 of face 0 (heap ID 2 * 8): its longest edge is face 0's prev edge, shared with face 1.
+    let child = *state.active.iter().find(|&&s| state.bisectors[s as usize].heap_id() == 16).unwrap();
+    assert_eq!(state.bisectors[child as usize].twin, 1);
+    assert_ne!(state.bisectors[1].twin, child, "face 1 is coarser: no diamond");
+
+    request_splits(&gpu, &pool, &[child]);
+    split_rounds(&gpu, &pool, 1);
+    let state = read_pool(&gpu, &pool);
+    check_conforming(&mesh, &state);
+    let heap_ids: Vec<u64> = state.active.iter().map(|&s| state.bisectors[s as usize].heap_id()).collect();
+    assert!(heap_ids.contains(&16), "the requester waits");
+    assert!(!heap_ids.contains(&9) && !heap_ids.contains(&13), "faces 1 and 5 split first");
+    assert_eq!(state.active.len(), 12);
+
+    // The commands are kept between rounds: the request is still there.
+    split_rounds(&gpu, &pool, 1);
+    let state = read_pool(&gpu, &pool);
+    check_conforming(&mesh, &state);
+    assert!(!state.active.iter().any(|&s| state.bisectors[s as usize].heap_id() == 16));
+    assert_eq!(state.active.len(), 14);
+}

@@ -23,7 +23,7 @@ const SHADER_CBT_REDUCTION: &str = include_str!("../shaders/cbt_reduction.wgsl")
 const SHADER_CBT_UPDATE: &str = include_str!("../shaders/cbt_update.wgsl");
 
 /// Workgroup size client kernels must use with [`Cbt::active_dispatch_args`]
-/// (`CBT_ACTIVE_GROUP_SIZE` in cbt_update.wgsl).
+/// (`CBT_ACTIVE_GROUP_SIZE` in cbt.wgsl).
 pub const ACTIVE_GROUP_SIZE: u32 = 64;
 
 // Must match cbt_reduction.wgsl / cbt_update.wgsl
