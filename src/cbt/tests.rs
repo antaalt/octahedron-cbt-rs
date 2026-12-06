@@ -3,79 +3,11 @@
 
 use super::*;
 
-// ---------------------------------------------------------------------------- Harness
+use crate::test_gpu::{gpu, Gpu};
 
-struct Gpu {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-}
-
-fn gpu() -> Option<Gpu> {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    desc.backends = wgpu::Backends::VULKAN;
-    let instance = wgpu::Instance::new(desc);
-    let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        force_fallback_adapter: false,
-        compatible_surface: None,
-        apply_limit_buckets: false,
-    })) {
-        Ok(adapter) => adapter,
-        Err(err) => {
-            eprintln!("skipping GPU test: no Vulkan adapter ({err})");
-            return None;
-        }
-    };
-    let adapter_limits = adapter.limits();
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("TestDevice"),
-        required_limits: wgpu::Limits {
-            max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
-            max_buffer_size: adapter_limits.max_buffer_size,
-            ..wgpu::Limits::default()
-        },
-        ..Default::default()
-    }))
-    .expect("request_device");
-    Some(Gpu { device, queue })
-}
-
-impl Gpu {
-    fn submit(&self, encode: impl FnOnce(&mut wgpu::CommandEncoder)) {
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        encode(&mut encoder);
-        self.queue.submit([encoder.finish()]);
-    }
-
-    fn reduce(&self, cbt: &Cbt) {
-        self.submit(|encoder| cbt.encode_reduction(&mut encoder.begin_compute_pass(&Default::default())));
-    }
-
-    fn reduce_and_update(&self, cbt: &Cbt) {
-        self.submit(|encoder| {
-            cbt.encode_reduction(&mut encoder.begin_compute_pass(&Default::default()));
-            cbt.encode_update(&mut encoder.begin_compute_pass(&Default::default()));
-        });
-    }
-
-    fn read_u32(&self, buffer: &wgpu::Buffer) -> Vec<u32> {
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Readback"),
-            size: buffer.size(),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.submit(|encoder| encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, buffer.size()));
-        staging.slice(..).map_async(wgpu::MapMode::Read, |result| result.expect("map_async"));
-        self.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
-        let data = staging.slice(..).get_mapped_range().expect("mapped range");
-        bytemuck::cast_slice(&data).to_vec()
-    }
-
-    fn allocator(&self, cbt: &Cbt) -> Allocator {
-        let raw = self.read_u32(cbt.allocator());
-        Allocator { cursor: raw[0], free: raw[1] as i32, active_count: raw[2] }
-    }
+fn allocator(gpu: &Gpu, cbt: &Cbt) -> Allocator {
+    let raw = gpu.read_u32(cbt.allocator());
+    Allocator { cursor: raw[0], free: raw[1] as i32, active_count: raw[2] }
 }
 
 #[derive(Debug, PartialEq)]
@@ -162,7 +94,7 @@ fn update_caches_slot_lists() {
             assert_eq!(slots[set.len()..], free[..], "free list, depth {depth}, {percent}%");
 
             assert_eq!(
-                gpu.allocator(&cbt),
+                allocator(&gpu, &cbt),
                 Allocator { cursor: 0, free: (cbt.capacity() - count) as i32, active_count: count }
             );
             let args = gpu.read_u32(cbt.active_dispatch_args());
@@ -193,7 +125,7 @@ fn update_folds_large_dispatch() {
     assert_eq!(slots[5..8], [2, 3, 4]);
     assert_eq!(slots[last as usize], last - 2);
     assert_eq!(slots[last as usize - 1], last - 3);
-    assert_eq!(gpu.allocator(&cbt).active_count, 5);
+    assert_eq!(allocator(&gpu, &cbt).active_count, 5);
 }
 
 // Test kernels: allocate one slot per thread, release every other active slot.
@@ -319,13 +251,13 @@ fn allocate_and_release() {
     allocated.dedup();
     assert_eq!(allocated.len() as u32, free_count, "allocated slots are unique");
     assert!(allocated.iter().all(|s| initial.binary_search(s).is_err()), "only free slots are allocated");
-    let state = gpu.allocator(&cbt);
+    let state = allocator(&gpu, &cbt);
     assert_eq!((state.cursor, state.free), (free_count, 0));
 
     // Counts are stale until the next reduction, then the pool is full.
     gpu.reduce_and_update(&cbt);
     assert_eq!(gpu.read_u32(cbt.heap())[1], capacity);
-    assert_eq!(gpu.allocator(&cbt), Allocator { cursor: 0, free: 0, active_count: capacity });
+    assert_eq!(allocator(&gpu, &cbt), Allocator { cursor: 0, free: 0, active_count: capacity });
 
     // ---- Release through the indirect "one thread per active slot" dispatch.
     let out = out_buffer(device, capacity);
@@ -341,7 +273,7 @@ fn allocate_and_release() {
 
     gpu.reduce_and_update(&cbt);
     let half = capacity / 2;
-    assert_eq!(gpu.allocator(&cbt), Allocator { cursor: 0, free: half as i32, active_count: half });
+    assert_eq!(allocator(&gpu, &cbt), Allocator { cursor: 0, free: half as i32, active_count: half });
     let slots = gpu.read_u32(cbt.slots());
     assert!(slots[..half as usize].iter().all(|s| s % 2 == 0));
     assert!(slots[half as usize..].iter().all(|s| s % 2 == 1));

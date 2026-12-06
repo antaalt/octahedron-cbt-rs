@@ -1,10 +1,16 @@
-//! Per frame:
+//! Two tessellations, selected by [`Settings::tessellation`] (see docs/cbt-2024-port.md):
+//!
+//! **CBT 2020** ([`Tessellation::Leb2020`]), per frame:
 //! 1. `CBT::dispatch`  : 1 thread, writes the indirect dispatch size of the split/merge pass
 //!                       and the node count readback.
 //! 2. `CBT::split` or `CBT::merge` (ping-pong) : one thread per leaf, updates the leaf bitfield.
 //! 3. `CBT::reduce`    : sum reduction of the bitfield up to the root of the heap ([`Cbt`]).
 //! 4. `Octahedron`     : task + mesh + fragment pipeline (`draw_mesh_tasks(1, 1, 1)`); the task
 //!                       shader emits one 64-triangle mesh workgroup per 64 leaves.
+//!
+//! **CBT 2024** ([`Tessellation::Bisector2024`], step 2: no subdivision yet), per frame:
+//! 1. `CBT::reduce` then `CBT::update` on the bisector pool ([`BisectorPool`]).
+//! 2. `Octahedron`: same pipeline, one triangle per active slot of the pool.
 //!
 //! Like the C++ version this requires mesh shaders and fragment barycentrics, i.e. the
 //! `EXPERIMENTAL_MESH_SHADER` and `SHADER_BARYCENTRICS` wgpu features on the Vulkan backend
@@ -19,6 +25,7 @@ use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
+use crate::bisector::{BaseMesh, BisectorPool, SHADER_BISECTOR};
 use crate::cbt::{Cbt, SHADER_CBT};
 use crate::gpu::{self, bind_group, bind_group_layout, storage_binding, uniform_binding};
 
@@ -30,6 +37,8 @@ pub const PLANET_RADIUS: f32 = 8192.0; // in meter
 pub const CBT_MAXIMUM_DEPTH: u32 = 24;
 /// Min depth must be 4 to have an octahedron shape. But more make it more spherical.
 pub const CBT_MINIMUM_DEPTH: u32 = 6;
+/// CBT 2024: the pool holds 2^depth bisectors (262,144), whatever their subdivision depth.
+pub const BISECTOR_POOL_DEPTH: u32 = 18;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -44,6 +53,8 @@ const SHADER_OCTAHEDRON: &str = include_str!("../shaders/octahedron.wgsl");
 const SHADER_CBT_DISPATCHER: &str = include_str!("../shaders/cbt_dispatcher.wgsl");
 const SHADER_CBT_SPLIT: &str = include_str!("../shaders/cbt_split.wgsl");
 const SHADER_OCTAHEDRON_RENDER: &str = include_str!("../shaders/octahedron_render.wgsl");
+const SHADER_OCTAHEDRON_RENDER_LEB: &str = include_str!("../shaders/octahedron_render_leb.wgsl");
+const SHADER_OCTAHEDRON_RENDER_BISECTOR: &str = include_str!("../shaders/octahedron_render_bisector.wgsl");
 
 // ---------------------------------------------------------------------------------------------
 // Uniform buffers (layouts must match the WGSL structs)
@@ -96,7 +107,17 @@ pub const OCT_DEBUG_MODES: [&str; 8] = [
 pub const SHADING_DEBUG_MODES: [&str; 4] = ["None", "Albedo", "Normal", "Texcoord"];
 pub const DEBUG_FLAG_WIREFRAME: u32 = 1 << 0;
 
+/// Which CBT drives the tessellation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tessellation {
+    /// CBT 2020: the CBT bitfield is the triangulation (square longest edge bisection).
+    Leb2020,
+    /// CBT 2024: bisectors in a CBT-managed pool, on the octahedron base mesh.
+    Bisector2024,
+}
+
 pub struct Settings {
+    pub tessellation: Tessellation,
     pub oct_debug_mode: u32,
     pub shading_debug_mode: u32,
     pub debug_flag: u32,
@@ -113,6 +134,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            tessellation: Tessellation::Leb2020,
             oct_debug_mode: 0,
             shading_debug_mode: 0,
             debug_flag: 0,
@@ -157,6 +179,9 @@ pub struct Renderer {
 
     oct_pipeline: wgpu::RenderPipeline,
     oct_bind_group: wgpu::BindGroup,
+    bisector_pool: BisectorPool,
+    bisector_pipeline: wgpu::RenderPipeline,
+    bisector_bind_group: wgpu::BindGroup,
     cbt_dispatcher_pipeline: wgpu::ComputePipeline,
     cbt_dispatcher_bind_group: wgpu::BindGroup,
     cbt_split_pipeline: wgpu::ComputePipeline,
@@ -257,41 +282,43 @@ impl Renderer {
         let depth_view = create_depth_target(&device, config.width, config.height);
 
         // ------------------------------------------------------------------ Shaders
-        let oct_source = shader_source(
-            &[SHADER_COMMON, SHADER_CBT, SHADER_CBT_LEB, SHADER_LEB, SHADER_OCTAHEDRON, SHADER_OCTAHEDRON_RENDER],
-            &format!("const MAX_MESH_WORKGROUPS: u32 = {max_mesh_workgroups}u;"),
-            "enable wgpu_mesh_shader;",
+        // The CBT 2020 heap and the CBT 2024 bisector pool have different depths.
+        let leb_defines = format!("const CBT_DEPTH: u32 = {CBT_MAXIMUM_DEPTH}u;");
+        let bisector_pool = BisectorPool::new(&device, &queue, "bisectors", BISECTOR_POOL_DEPTH, &BaseMesh::octahedron());
+        log::info!("Bisector pool: {} MiB", bisector_pool.memory_size() >> 20);
+
+        let mesh_defines = format!("const MAX_MESH_WORKGROUPS: u32 = {max_mesh_workgroups}u;");
+        let render_parts = [SHADER_COMMON, SHADER_LEB, SHADER_OCTAHEDRON, SHADER_OCTAHEDRON_RENDER];
+        let oct_module = create_mesh_shader(
+            &device,
+            "octahedron",
+            &[&render_parts[..], &[SHADER_CBT, SHADER_CBT_LEB, SHADER_OCTAHEDRON_RENDER_LEB]].concat(),
+            &format!("{mesh_defines}\n{leb_defines}"),
         );
-        // SAFETY: as recommended for mesh shaders, skip runtime checks to avoid the costly
-        // zero initialization of the mesh output workgroup memory. Heap indices are in range by
-        // construction of the CBT and all loops terminate.
-        let oct_module = gpu::create_checked_shader(&device, "octahedron", || unsafe {
-            device.create_shader_module_trusted(
-                wgpu::ShaderModuleDescriptor {
-                    label: Some("octahedron"),
-                    source: wgpu::ShaderSource::Wgsl(Cow::Owned(oct_source)),
-                },
-                wgpu::ShaderRuntimeChecks::unchecked(),
-            )
-        });
+        let bisector_module = create_mesh_shader(
+            &device,
+            "octahedron-bisector",
+            &[&render_parts[..], &[SHADER_CBT, SHADER_BISECTOR, SHADER_OCTAHEDRON_RENDER_BISECTOR]].concat(),
+            &format!("{mesh_defines}\n{}", bisector_pool.defines()),
+        );
         let dispatcher_module = create_shader(
             &device,
             "cbt-dispatcher",
             &[SHADER_COMMON, SHADER_CBT, SHADER_CBT_LEB, SHADER_CBT_DISPATCHER],
-            "",
+            &leb_defines,
         );
         let split_parts = [SHADER_COMMON, SHADER_CBT, SHADER_CBT_LEB, SHADER_LEB, SHADER_OCTAHEDRON, SHADER_CBT_SPLIT];
         let split_module = create_shader(
             &device,
             "cbt-split",
             &split_parts,
-            "const CBT_SPLIT_PASS: bool = true;",
+            &format!("{leb_defines}\nconst CBT_SPLIT_PASS: bool = true;"),
         );
         let merge_module = create_shader(
             &device,
             "cbt-merge",
             &split_parts,
-            "const CBT_SPLIT_PASS: bool = false;",
+            &format!("{leb_defines}\nconst CBT_SPLIT_PASS: bool = false;"),
         );
 
         // ------------------------------------------------------------------ Buffers
@@ -347,6 +374,19 @@ impl Renderer {
                 (task_mesh_fragment, storage_binding(true)),  // CbtHeap
             ],
         );
+        let bisector_layout = bind_group_layout(
+            &device,
+            "OctBisectorLayout",
+            &[
+                (task_mesh_fragment, uniform_binding(false)), // CameraUBO
+                (task_mesh_fragment, uniform_binding(false)), // OctUBO
+                (task_mesh_fragment, uniform_binding(false)), // ShadingUBO
+                (S::TASK | S::MESH, storage_binding(true)),   // CbtHeap
+                (S::MESH, storage_binding(true)),             // CbtSlots
+                (S::MESH, storage_binding(true)),             // Bisectors
+                (S::MESH, storage_binding(true)),             // BaseMesh
+            ],
+        );
         let cbt_layout = bind_group_layout(
             &device,
             "CbtLayout",
@@ -366,47 +406,9 @@ impl Renderer {
         );
 
         // ------------------------------------------------------------------ Pipelines
-        let oct_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("oct"),
-            bind_group_layouts: &[Some(&oct_layout)],
-            immediate_size: 0,
-        });
-        let oct_pipeline = device.create_mesh_pipeline(&wgpu::MeshPipelineDescriptor {
-            label: Some("oct"),
-            layout: Some(&oct_pipeline_layout),
-            task: Some(wgpu::TaskState {
-                module: &oct_module,
-                entry_point: Some("ts_main"),
-                compilation_options: Default::default(),
-            }),
-            mesh: wgpu::MeshState {
-                module: &oct_module,
-                entry_point: Some("ms_main"),
-                compilation_options: Default::default(),
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &oct_module,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(config.format.into())],
-            }),
-            multiview: None,
-            cache: None,
-        });
+        let oct_pipeline = create_mesh_pipeline(&device, "oct", &oct_layout, &oct_module, config.format);
+        let bisector_pipeline =
+            create_mesh_pipeline(&device, "oct-bisector", &bisector_layout, &bisector_module, config.format);
 
         let compute_pipeline = |label: &str, layout: &wgpu::BindGroupLayout, module: &wgpu::ShaderModule, entry: &str| {
             gpu::compute_pipeline(&device, label, layout, module, entry)
@@ -425,6 +427,20 @@ impl Renderer {
                 oct_uniform_buffer.as_entire_binding(),
                 shading_uniform_buffer.as_entire_binding(),
                 cbt_heap.as_entire_binding(),
+            ],
+        );
+        let bisector_bind_group = bind_group(
+            &device,
+            "OctBisectorSet",
+            &bisector_layout,
+            &[
+                camera_uniform_buffer.as_entire_binding(),
+                oct_uniform_buffer.as_entire_binding(),
+                shading_uniform_buffer.as_entire_binding(),
+                bisector_pool.cbt().heap().as_entire_binding(),
+                bisector_pool.cbt().slots().as_entire_binding(),
+                bisector_pool.bisectors().as_entire_binding(),
+                bisector_pool.base_mesh().as_entire_binding(),
             ],
         );
         let cbt_bind_group = bind_group(
@@ -452,6 +468,9 @@ impl Renderer {
             depth_view,
             oct_pipeline,
             oct_bind_group,
+            bisector_pool,
+            bisector_pipeline,
+            bisector_bind_group,
             cbt_dispatcher_pipeline,
             cbt_dispatcher_bind_group,
             cbt_split_pipeline,
@@ -564,6 +583,73 @@ impl Renderer {
         self.queue.write_buffer(&self.shading_uniform_buffer, 0, bytemuck::bytes_of(&shading));
         self.queue.write_buffer(&self.cbt_uniform_buffer, 0, bytemuck::bytes_of(&cbt));
 
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("Frame") });
+        let start_readback = !self.readback_pending;
+        match settings.tessellation {
+            Tessellation::Leb2020 => self.encode_leb_2020(&mut encoder, settings, start_readback),
+            Tessellation::Bisector2024 => self.encode_bisector_2024(&mut encoder, start_readback),
+        }
+
+        // ---------------------------------------------------------------- Octahedron
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Octahedron"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &frame_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 1.8, g: 0.8, b: 0.8, a: 1.0 }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            match settings.tessellation {
+                Tessellation::Leb2020 => {
+                    pass.set_pipeline(&self.oct_pipeline);
+                    pass.set_bind_group(0, &self.oct_bind_group, &[]);
+                }
+                Tessellation::Bisector2024 => {
+                    pass.set_pipeline(&self.bisector_pipeline);
+                    pass.set_bind_group(0, &self.bisector_bind_group, &[]);
+                }
+            }
+            pass.draw_mesh_tasks(1, 1, 1);
+        }
+
+        overlay(&self.device, &self.queue, &mut encoder, &frame_view);
+
+        self.queue.submit(Some(encoder.finish()));
+
+        if start_readback {
+            self.readback_pending = true;
+            let ready = self.readback_ready.clone();
+            self.readback_staging_buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    if result.is_ok() {
+                        ready.store(true, Ordering::Release);
+                    }
+                });
+        }
+
+        self.queue.present(frame);
+    }
+
+    /// CBT 2020: split or merge (ping-pong), then reduction. The dispatcher writes the leaf
+    /// count for the readback.
+    fn encode_leb_2020(&mut self, encoder: &mut wgpu::CommandEncoder, settings: &mut Settings, start_readback: bool) {
         // ---------------------------------------------------------------- Split / merge ping-pong
         if !settings.merge_enabled && self.current_subdivision == CbtSubdivision::Merge {
             self.current_subdivision = CbtSubdivision::Split;
@@ -574,8 +660,6 @@ impl Renderer {
         let debug_run = !settings.step_by_step || settings.step_requested;
         let run_split = debug_run && settings.split_enabled && self.current_subdivision == CbtSubdivision::Split;
         let run_merge = debug_run && settings.merge_enabled && self.current_subdivision == CbtSubdivision::Merge;
-
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("Frame") });
 
         // ---------------------------------------------------------------- CBT compute
         if run_split || run_merge {
@@ -612,58 +696,28 @@ impl Renderer {
             self.cbt.encode_reduction(&mut pass);
         }
 
-        let start_readback = !self.readback_pending;
         if start_readback {
             encoder.copy_buffer_to_buffer(&self.readback_buffer, 0, &self.readback_staging_buffer, 0, 16);
         }
+    }
 
-        // ---------------------------------------------------------------- Octahedron
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Octahedron"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &frame_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 1.8, g: 0.8, b: 0.8, a: 1.0 }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.oct_pipeline);
-            pass.set_bind_group(0, &self.oct_bind_group, &[]);
-            pass.draw_mesh_tasks(1, 1, 1);
-        }
-
-        overlay(&self.device, &self.queue, &mut encoder, &frame_view);
-
-        self.queue.submit(Some(encoder.finish()));
-
+    /// CBT 2024: no subdivision yet (step 2), only the per-frame pool maintenance: reduction,
+    /// then the slot cache the mesh shader reads. The leaf count readback is the allocator's
+    /// active count.
+    fn encode_bisector_2024(&mut self, encoder: &mut wgpu::CommandEncoder, start_readback: bool) {
+        let cbt = self.bisector_pool.cbt();
+        cbt.encode_reduction(&mut encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("Bisectors::reduce"),
+            timestamp_writes: None,
+        }));
+        cbt.encode_update(&mut encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("Bisectors::update"),
+            timestamp_writes: None,
+        }));
         if start_readback {
-            self.readback_pending = true;
-            let ready = self.readback_ready.clone();
-            self.readback_staging_buffer
-                .slice(..)
-                .map_async(wgpu::MapMode::Read, move |result| {
-                    if result.is_ok() {
-                        ready.store(true, Ordering::Release);
-                    }
-                });
+            // CbtAllocator::active_count
+            encoder.copy_buffer_to_buffer(cbt.allocator(), 8, &self.readback_staging_buffer, 0, 4);
         }
-
-        self.queue.present(frame);
     }
 }
 
@@ -676,13 +730,64 @@ fn renderer_defines(extra: &str) -> String {
     format!(
         "const PLANET_RADIUS: f32 = {PLANET_RADIUS:?};
 const CBT_MAXIMUM_DEPTH: u32 = {CBT_MAXIMUM_DEPTH}u;
-const CBT_DEPTH: u32 = {CBT_MAXIMUM_DEPTH}u;
 {extra}"
     )
 }
 
-fn shader_source(parts: &[&str], defines: &str, directives: &str) -> String {
-    gpu::shader_source(parts, &renderer_defines(defines), directives)
+/// Task + mesh + fragment module.
+fn create_mesh_shader(device: &wgpu::Device, label: &str, parts: &[&str], defines: &str) -> wgpu::ShaderModule {
+    let source = gpu::shader_source(parts, &renderer_defines(defines), "enable wgpu_mesh_shader;");
+    // SAFETY: as recommended for mesh shaders, skip runtime checks to avoid the costly
+    // zero initialization of the mesh output workgroup memory. Heap indices and slots are in
+    // range by construction of the CBT and all loops terminate.
+    gpu::create_checked_shader(device, label, || unsafe {
+        device.create_shader_module_trusted(
+            wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)) },
+            wgpu::ShaderRuntimeChecks::unchecked(),
+        )
+    })
+}
+
+fn create_mesh_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    module: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(layout)],
+        immediate_size: 0,
+    });
+    device.create_mesh_pipeline(&wgpu::MeshPipelineDescriptor {
+        label: Some(label),
+        layout: Some(&pipeline_layout),
+        task: Some(wgpu::TaskState { module, entry_point: Some("ts_main"), compilation_options: Default::default() }),
+        mesh: wgpu::MeshState { module, entry_point: Some("ms_main"), compilation_options: Default::default() },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: Some(wgpu::Face::Back),
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(format.into())],
+        }),
+        multiview: None,
+        cache: None,
+    })
 }
 
 fn create_shader(device: &wgpu::Device, label: &str, parts: &[&str], defines: &str) -> wgpu::ShaderModule {

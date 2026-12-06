@@ -1,12 +1,17 @@
 //! Octahedron planet tessellated with a concurrent binary tree (CBT) + longest edge bisection.
 
+// Parts of the CBT 2024 API (allocation, neighbors) are only used by the tests until the
+// split / merge kernels of steps 3 and 4.
+#[allow(dead_code)]
+mod bisector;
 mod camera;
-// The allocator half of the API is only used by the tests until step 2 of the CBT 2024 port.
 #[allow(dead_code)]
 mod cbt;
 mod gpu;
 mod gui;
 mod renderer;
+#[cfg(test)]
+mod test_gpu;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -81,7 +86,15 @@ impl ApplicationHandler for App {
             renderer,
             gui,
             camera,
-            settings: Settings::default(),
+            settings: Settings {
+                // `--cbt-2024`: start with the CBT 2024 bisector tessellation.
+                tessellation: if std::env::args().any(|arg| arg == "--cbt-2024") {
+                    renderer::Tessellation::Bisector2024
+                } else {
+                    renderer::Tessellation::Leb2020
+                },
+                ..Settings::default()
+            },
             mouse: MouseState::default(),
             last_frame: Instant::now(),
             frame_count: 0,

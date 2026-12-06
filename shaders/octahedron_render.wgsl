@@ -1,4 +1,5 @@
-// Requires: common.wgsl, cbt.wgsl, cbt_leb.wgsl, leb.wgsl, octahedron.wgsl
+// Requires: common.wgsl, leb.wgsl, octahedron.wgsl, then a front end:
+// octahedron_render_leb.wgsl or octahedron_render_bisector.wgsl
 // Requires the EXPERIMENTAL_MESH_SHADER and SHADER_BARYCENTRICS features
 // (`enable wgpu_mesh_shader;` is prepended by the Rust side, directives must come first).
 
@@ -22,9 +23,7 @@ struct ShadingUniformBuffer {
 @group(0) @binding(0) var<uniform> u_camera: CameraUniformBuffer;
 @group(0) @binding(1) var<uniform> u_oct: OctUniformBuffer;
 @group(0) @binding(2) var<uniform> u_shading: ShadingUniformBuffer;
-@group(0) @binding(3) var<storage, read> u_heap: array<u32>;
-
-fn heap_read(index: u32) -> u32 { return u_heap[index]; }
+// Bindings 3+ are declared by the front end.
 
 fn get_sun_dir() -> vec3<f32> {
     return normalize(u_shading.sun_dir);
@@ -56,7 +55,9 @@ fn shade(albedo: vec3<f32>, normal: vec3<f32>, texcoord: vec2<f32>, shadow: f32,
     return color;
 }
 
-// ---------- Task (octahedron.task) ----------
+// ---------- Meshlet output, shared by the task / mesh front ends ----------
+// octahedron_render_leb.wgsl (CBT 2020) and octahedron_render_bisector.wgsl (CBT 2024) each
+// define `ts_main` and `ms_main`, and emit their triangles with `emit_triangle`.
 // Each leaf = 3 vert / tri, max 256 vert per mesh shader so we dispatch along workgroup.
 const TRIANGLE_PER_MESHLET: u32 = 64u;
 
@@ -65,16 +66,6 @@ struct TaskPayload {
 };
 var<task_payload> s_payload: TaskPayload;
 
-@task @payload(s_payload) @workgroup_size(1)
-fn ts_main() -> @builtin(mesh_task_size) vec3<u32> {
-    let leaf_node_count = heap_read(1u);
-    s_payload.unused = 0u;
-    let patch_count = (leaf_node_count + TRIANGLE_PER_MESHLET - 1u) / TRIANGLE_PER_MESHLET;
-    // MAX_MESH_WORKGROUPS is injected from the device limits.
-    return vec3<u32>(min(patch_count, MAX_MESH_WORKGROUPS), 1u, 1u);
-}
-
-// ---------- Mesh (octahedron.mesh, entry point mainCBT) ----------
 struct OctVertex {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) world_space_position: vec3<f32>,
@@ -82,6 +73,9 @@ struct OctVertex {
     @location(2) oct_uv: vec2<f32>,
     @location(3) @interpolate(flat) leaf_id: u32,
     @location(4) @interpolate(flat) heap_id: u32,
+    @location(5) @interpolate(flat) depth: u32,
+    // Only computed in the OCT_DEBUG_DENSITY mode.
+    @location(6) @interpolate(flat) screen_area: f32,
 };
 
 struct OctPrimitive {
@@ -96,49 +90,47 @@ struct OctMeshOutput {
 };
 var<workgroup> mesh_output: OctMeshOutput;
 
-@mesh(mesh_output) @payload(s_payload) @workgroup_size(64)
-fn ms_main(
-    @builtin(local_invocation_id) local_id: vec3<u32>,
-    @builtin(workgroup_id) group_id: vec3<u32>,
-) {
-    // Leaf to render.
-    let total_leaf_node_count = heap_read(1u);
-    let group_leaf_offset = group_id.x * TRIANGLE_PER_MESHLET;
+// Number of mesh workgroups for `leaf_count` triangles.
+fn meshlet_count(leaf_count: u32) -> u32 {
+    let patch_count = (leaf_count + TRIANGLE_PER_MESHLET - 1u) / TRIANGLE_PER_MESHLET;
+    // MAX_MESH_WORKGROUPS is injected from the device limits.
+    return min(patch_count, MAX_MESH_WORKGROUPS);
+}
 
-    // Same output along all workgroup.
-    // (The C++ used the per-invocation offset here, the workgroup one is what was intended.)
-    if (local_id.x == 0u) {
-        let triangle_count = min(TRIANGLE_PER_MESHLET, total_leaf_node_count - group_leaf_offset);
-        mesh_output.vertex_count = triangle_count * 3u;
-        mesh_output.primitive_count = triangle_count;
+// Sets the output size of the meshlet `group_index` (call from one invocation).
+fn set_meshlet_size(group_index: u32, leaf_count: u32) {
+    let triangle_count = min(TRIANGLE_PER_MESHLET, leaf_count - group_index * TRIANGLE_PER_MESHLET);
+    mesh_output.vertex_count = triangle_count * 3u;
+    mesh_output.primitive_count = triangle_count;
+}
+
+// Emits triangle `tri_id` of the meshlet from its vertices in octahedral map UV space.
+fn emit_triangle(tri_id: u32, uv: array<vec2<f32>, 3>, leaf_index: u32, heap_id: u32, depth: u32) {
+    let mvp = u_camera.projection * u_camera.view;
+    var screen_area = 0.0;
+    if (u_oct.debug_mode == OCT_DEBUG_DENSITY) {
+        screen_area = triangle_area_on_screen(uv[0], uv[1], uv[2], mvp * S_MODEL);
     }
+    for (var i_vert = 0u; i_vert < 3u; i_vert++) {
+        let cbt_uv = uv[i_vert];
 
-    let leaf_index = group_leaf_offset + local_id.x;
-    if (leaf_index < total_leaf_node_count) {
-        let heap_index = decode_cbt_heap_index(leaf_index);
-        // Transform base triangle
-        let t = decode_leb_triangle(heap_index);
+        var world_pos = spherify(compute_octahedron_pos_from_cbt_uv(cbt_uv));
+        let surface_world_normal = normalize(world_pos);
+        let disp = get_oct_terrain_height_high(cbt_uv) / PLANET_RADIUS; // rescaled later.
+        world_pos += surface_world_normal * disp;
 
-        let tri_id = local_id.x;
-        for (var i_vert = 0u; i_vert < 3u; i_vert++) {
-            let cbt_uv = vec2<f32>(t[0][i_vert], t[1][i_vert]);
-
-            var world_pos = spherify(compute_octahedron_pos_from_cbt_uv(cbt_uv));
-            let surface_world_normal = normalize(world_pos);
-            let disp = get_oct_terrain_height_high(cbt_uv) / PLANET_RADIUS; // rescaled later.
-            world_pos += surface_world_normal * disp;
-
-            let world_pos4 = S_MODEL * vec4<f32>(world_pos, 1.0);
-            let vertex_id = tri_id * 3u + i_vert;
-            mesh_output.vertices[vertex_id].clip_position = u_camera.projection * u_camera.view * world_pos4;
-            mesh_output.vertices[vertex_id].world_space_position = world_pos4.xyz;
-            mesh_output.vertices[vertex_id].world_space_normal = surface_world_normal;
-            mesh_output.vertices[vertex_id].oct_uv = cbt_uv;
-            mesh_output.vertices[vertex_id].leaf_id = leaf_index;
-            mesh_output.vertices[vertex_id].heap_id = heap_index;
-        }
-        mesh_output.primitives[tri_id].indices = vec3<u32>(0u, 1u, 2u) + tri_id * 3u;
+        let world_pos4 = S_MODEL * vec4<f32>(world_pos, 1.0);
+        let vertex_id = tri_id * 3u + i_vert;
+        mesh_output.vertices[vertex_id].clip_position = mvp * world_pos4;
+        mesh_output.vertices[vertex_id].world_space_position = world_pos4.xyz;
+        mesh_output.vertices[vertex_id].world_space_normal = surface_world_normal;
+        mesh_output.vertices[vertex_id].oct_uv = cbt_uv;
+        mesh_output.vertices[vertex_id].leaf_id = leaf_index;
+        mesh_output.vertices[vertex_id].heap_id = heap_id;
+        mesh_output.vertices[vertex_id].depth = depth;
+        mesh_output.vertices[vertex_id].screen_area = screen_area;
     }
+    mesh_output.primitives[tri_id].indices = vec3<u32>(0u, 1u, 2u) + tri_id * 3u;
 }
 
 // ---------- Fragment ----------
@@ -222,12 +214,11 @@ fn fs_main(a_vertex: OctVertex, @builtin(barycentric) barycentric: vec3<f32>) ->
     } else if (mode == OCT_DEBUG_HEAP_INDEX) {
         albedo = get_color3(a_vertex.heap_id);
     } else if (mode == OCT_DEBUG_DEPTH) {
-        albedo = get_color3(firstLeadingBit(a_vertex.heap_id));
+        albedo = get_color3(a_vertex.depth);
     } else if (mode == OCT_DEBUG_CHECKER) {
         albedo = checker(a_vertex.oct_uv * 10.0, vec3<f32>(0.1, 0.1, 0.1), vec3<f32>(0.8, 0.8, 0.8));
     } else if (mode == OCT_DEBUG_DENSITY) {
-        let area = compute_cbt_triangle_area_on_screen(a_vertex.heap_id, u_camera.projection * u_camera.view * S_MODEL);
-        albedo = vec3<f32>(area * 1000.0, 0.0, 0.0);
+        albedo = vec3<f32>(a_vertex.screen_area * 1000.0, 0.0, 0.0);
     }
 
     return shade(

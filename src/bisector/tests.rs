@@ -1,0 +1,226 @@
+use super::*;
+use crate::gpu;
+use crate::test_gpu::gpu;
+
+/// CPU mirror of `compute_octahedron_pos_from_cbt_uv` (octahedron.wgsl).
+fn octahedron_position(uv: [f64; 2]) -> [f64; 3] {
+    let sign = |x: f64| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 };
+    let (mut x, mut y) = (2.0 * uv[0] - 1.0, 2.0 * uv[1] - 1.0);
+    let z = 1.0 - x.abs() - y.abs();
+    if z < 0.0 {
+        (x, y) = (sign(x) * (1.0 - y.abs()), sign(y) * (1.0 - x.abs()));
+    }
+    [x, y, z]
+}
+
+fn uv64(v: [f32; 2]) -> [f64; 2] {
+    [v[0] as f64, v[1] as f64]
+}
+
+/// Twice the signed area (> 0: counter-clockwise).
+fn signed_area2(t: &[[f64; 2]; 3]) -> f64 {
+    let (a, b, c) = (t[0], t[1], t[2]);
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn close(a: [f64; 2], b: [f64; 2], eps: f64) -> bool {
+    (a[0] - b[0]).abs() <= eps && (a[1] - b[1]).abs() <= eps
+}
+
+/// Edges in the order of the neighbor slots: prev (v0, v1), next (v1, v2), twin (v2, v0).
+fn edges(t: &UvTriangle) -> [([f64; 2], [f64; 2]); 3] {
+    let v = t.v.map(uv64);
+    [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])]
+}
+
+fn slots(n: &Neighbors) -> [u32; 3] {
+    [n.prev, n.next, n.twin]
+}
+
+#[test]
+fn octahedron_base_mesh_is_conforming() {
+    let mesh = BaseMesh::octahedron();
+    assert_eq!(mesh.depth(), 3);
+    assert_eq!(mesh.root_heap_id(0), 8);
+    let same_point = |a: [f64; 2], b: [f64; 2]| {
+        let (p, q) = (octahedron_position(a), octahedron_position(b));
+        (0..3).all(|k| (p[k] - q[k]).abs() < 1e-12)
+    };
+    for (i, (tri, n)) in mesh.triangles.iter().zip(&mesh.neighbors).enumerate() {
+        let v = tri.v.map(uv64);
+        assert!(signed_area2(&v) > 0.0, "face {i} must be counter-clockwise");
+        // Longest edge v2 -> v0.
+        let len2 = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2);
+        assert!(len2(v[2], v[0]) > len2(v[0], v[1]) && len2(v[2], v[0]) > len2(v[1], v[2]));
+
+        for (edge, &j) in edges(tri).iter().zip(&slots(n)) {
+            // The neighbor points back to us, across the same edge of the octahedron (in the
+            // opposite direction, both faces being counter-clockwise).
+            let back: Vec<usize> = slots(&mesh.neighbors[j as usize])
+                .iter()
+                .enumerate()
+                .filter(|(_, k)| **k == i as u32)
+                .map(|(slot, _)| slot)
+                .collect();
+            assert_eq!(back.len(), 1, "face {j} must reference face {i} exactly once");
+            let other = edges(&mesh.triangles[j as usize])[back[0]];
+            assert!(
+                same_point(edge.0, other.1) && same_point(edge.1, other.0),
+                "faces {i} and {j} don't share their edge on the octahedron"
+            );
+        }
+        assert_eq!(mesh.neighbors[n.twin as usize].twin, i as u32, "twins are mutual");
+    }
+}
+
+#[test]
+fn decode_halves_and_keeps_winding() {
+    let mesh = BaseMesh::octahedron();
+    let d0 = mesh.depth();
+    for (i, base) in mesh.triangles.iter().enumerate() {
+        let base_area = signed_area2(&base.v.map(uv64));
+        assert_eq!(decode_triangle(base, d0, mesh.root_heap_id(i as u32)), base.v.map(uv64));
+        for depth in 0..8u32 {
+            for path in 0..1u64 << depth {
+                let heap_id = mesh.root_heap_id(i as u32) << depth | path;
+                let t = decode_triangle(base, d0, heap_id);
+                let area = signed_area2(&t);
+                assert!((area - base_area / (1u64 << depth) as f64).abs() < 1e-12, "{heap_id}: area {area}");
+
+                // The children split the triangle in two halves: the parent centroid is the
+                // mean of the children's ones.
+                let centroid = |t: [[f64; 2]; 3]| {
+                    [(t[0][0] + t[1][0] + t[2][0]) / 3.0, (t[0][1] + t[1][1] + t[2][1]) / 3.0]
+                };
+                let (c0, c1) = (
+                    centroid(decode_triangle(base, d0, heap_id * 2)),
+                    centroid(decode_triangle(base, d0, heap_id * 2 + 1)),
+                );
+                assert!(close(centroid(t), [(c0[0] + c1[0]) / 2.0, (c0[1] + c1[1]) / 2.0], 1e-12));
+            }
+        }
+    }
+}
+
+const SHADER_TEST_DECODE: &str = r#"
+@group(0) @binding(0) var<storage, read> u_heap_ids: array<vec2<u32>>;
+@group(0) @binding(1) var<storage, read> u_base_mesh: array<UvTriangle>;
+@group(0) @binding(2) var<storage, read_write> u_out: array<UvTriangle>;
+@group(0) @binding(3) var<storage, read_write> u_base_index: array<u32>;
+
+@compute @workgroup_size(64)
+fn decode(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let i = global_id.x;
+    if (i >= arrayLength(&u_heap_ids)) {
+        return;
+    }
+    let heap_id = u_heap_ids[i];
+    let base = bisector_base_index(heap_id);
+    u_base_index[i] = base;
+    u_out[i] = bisector_decode_triangle(heap_id, u_base_mesh[base]);
+}
+"#;
+
+#[test]
+fn gpu_decode_matches_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let device = &gpu.device;
+    let mesh = BaseMesh::octahedron();
+    let d0 = mesh.depth();
+
+    // Every base triangle at every depth the u64 allows, with pseudo-random paths.
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut heap_ids = Vec::new();
+    for i in 0..mesh.triangles.len() as u32 {
+        for depth in 0..=63 - d0 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let path = if depth == 0 { 0 } else { state & (u64::MAX >> (64 - depth)) };
+            heap_ids.push(mesh.root_heap_id(i) << depth | path);
+        }
+    }
+    assert!(heap_ids.iter().any(|h| h >> 63 == 1), "covers the full 64 bits");
+
+    use wgpu::util::DeviceExt;
+    let ids: Vec<[u32; 2]> = heap_ids.iter().map(|h| [*h as u32, (h >> 32) as u32]).collect();
+    let init = |contents: &[u8], usage| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents, usage })
+    };
+    use wgpu::BufferUsages as U;
+    let ids_buffer = init(bytemuck::cast_slice(&ids), U::STORAGE);
+    let base_buffer = init(bytemuck::cast_slice(&mesh.triangles), U::STORAGE);
+    let out = init(&vec![0; heap_ids.len() * size_of::<UvTriangle>()], U::STORAGE | U::COPY_SRC);
+    let out_base = init(&vec![0; heap_ids.len() * 4], U::STORAGE | U::COPY_SRC);
+
+    let layout = gpu::bind_group_layout(
+        device,
+        "TestDecode",
+        &[
+            (wgpu::ShaderStages::COMPUTE, gpu::storage_binding(true)),
+            (wgpu::ShaderStages::COMPUTE, gpu::storage_binding(true)),
+            (wgpu::ShaderStages::COMPUTE, gpu::storage_binding(false)),
+            (wgpu::ShaderStages::COMPUTE, gpu::storage_binding(false)),
+        ],
+    );
+    let defines = format!("const BISECTOR_BASE_DEPTH: u32 = {d0}u;");
+    let module = gpu::create_checked_shader(device, "test-decode", || {
+        gpu::create_shader(device, "test-decode", &[SHADER_BISECTOR, SHADER_TEST_DECODE], &defines)
+    });
+    let pipeline = gpu::compute_pipeline(device, "TestDecode", &layout, &module, "decode");
+    let bind_group = gpu::bind_group(
+        device,
+        "TestDecode",
+        &layout,
+        &[
+            ids_buffer.as_entire_binding(),
+            base_buffer.as_entire_binding(),
+            out.as_entire_binding(),
+            out_base.as_entire_binding(),
+        ],
+    );
+    gpu.submit(|encoder| {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups((heap_ids.len() as u32).div_ceil(64), 1, 1);
+    });
+
+    let raw = gpu.read_u32(&out);
+    let triangles: &[UvTriangle] = bytemuck::cast_slice(&raw);
+    let bases = gpu.read_u32(&out_base);
+    for (k, &heap_id) in heap_ids.iter().enumerate() {
+        let base = (heap_id >> (63 - heap_id.leading_zeros() - d0)) - (1 << d0);
+        assert_eq!(bases[k] as u64, base, "base of heap ID {heap_id:#x}");
+        let expected = decode_triangle(&mesh.triangles[base as usize], d0, heap_id);
+        let got = triangles[k].v.map(uv64);
+        // f32 rounding only: the error must not grow with the depth.
+        for v in 0..3 {
+            assert!(close(got[v], expected[v], 1e-6), "heap ID {heap_id:#x}: {got:?} vs {expected:?}");
+        }
+    }
+}
+
+#[test]
+fn pool_starts_with_the_base_mesh() {
+    let Some(gpu) = gpu() else { return };
+    let mesh = BaseMesh::octahedron();
+    let pool = BisectorPool::new(&gpu.device, &gpu.queue, "test", 10, &mesh);
+    gpu.reduce_and_update(pool.cbt());
+
+    assert_eq!(gpu.read_u32(pool.cbt().heap())[1], 8, "8 allocated slots");
+    let slots = gpu.read_u32(pool.cbt().slots());
+    assert_eq!(slots[..8], [0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(slots[8], 8, "free list starts after the base mesh");
+    let allocator = gpu.read_u32(pool.cbt().allocator());
+    assert_eq!(allocator[2], 8, "active count");
+
+    let raw = gpu.read_u32(pool.bisectors());
+    let bisectors: &[Bisector] = bytemuck::cast_slice(&raw);
+    for (i, b) in bisectors[..8].iter().enumerate() {
+        let n = mesh.neighbors[i];
+        assert_eq!(b.heap_id(), 8 + i as u64);
+        assert_eq!((b.next, b.prev, b.twin, b.flags), (n.next, n.prev, n.twin, 0));
+    }
+    assert!(pool.memory_size() > 0);
+}

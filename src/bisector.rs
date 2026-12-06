@@ -1,0 +1,212 @@
+//! Bisector pool (CBT 2024): the triangles of a longest edge bisection of a base mesh, one per
+//! slot of a [`Cbt`] memory pool. See shaders/bisector.wgsl for the heap ID, triangle and
+//! neighbor conventions, and docs/cbt-2024-port.md.
+
+use bytemuck::{Pod, Zeroable};
+
+use crate::cbt::Cbt;
+
+pub const SHADER_BISECTOR: &str = include_str!("../shaders/bisector.wgsl");
+
+/// No neighbor (mesh boundary).
+pub const BISECTOR_NONE: u32 = u32::MAX;
+
+/// `Bisector` in bisector.wgsl (24 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct Bisector {
+    /// u64 heap ID as (low, high).
+    pub heap_id: [u32; 2],
+    pub next: u32,
+    pub prev: u32,
+    pub twin: u32,
+    pub flags: u32,
+}
+
+impl Bisector {
+    pub fn heap_id(&self) -> u64 {
+        self.heap_id[0] as u64 | (self.heap_id[1] as u64) << 32
+    }
+}
+
+/// `UvTriangle` in bisector.wgsl: (v0, v1, v2), longest edge v2 -> v0.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct UvTriangle {
+    pub v: [[f32; 2]; 3],
+}
+
+/// Neighbors of a base triangle, as base triangle indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Neighbors {
+    /// Across (v1, v2).
+    pub next: u32,
+    /// Across (v0, v1).
+    pub prev: u32,
+    /// Across (v2, v0), the longest edge.
+    pub twin: u32,
+}
+
+/// Base mesh of the bisection. Each triangle must be bisectable along v2 -> v0, and its twin
+/// must share that edge, so that the root bisectors form a conforming triangulation.
+pub struct BaseMesh {
+    pub triangles: Vec<UvTriangle>,
+    pub neighbors: Vec<Neighbors>,
+}
+
+impl BaseMesh {
+    /// `BISECTOR_BASE_DEPTH`: number of heap ID bits used by the base triangle index.
+    pub fn depth(&self) -> u32 {
+        (self.triangles.len() as u32).next_power_of_two().trailing_zeros()
+    }
+
+    /// Heap ID of the root bisector of base triangle `index`.
+    pub fn root_heap_id(&self, index: u32) -> u64 {
+        (1u64 << self.depth()) + index as u64
+    }
+
+    /// The 8 faces of the octahedron in the octahedral map UV square [0, 1]^2 (the parameter
+    /// space of the planet, see `compute_octahedron_pos_from_cbt_uv` in octahedron.wgsl).
+    ///
+    /// The square is cut in 4 quadrants around its center C. In each quadrant the diagonal
+    /// joining the two edge midpoints (the equator) splits it into an inner face (apex C, upper
+    /// hemisphere) and an outer face (apex: the square corner, lower hemisphere), twins along
+    /// that diagonal. The square borders fold onto themselves: the legs of the outer faces are
+    /// shared with the outer face of the next quadrant.
+    ///
+    /// ```text
+    ///  NW ----- N ----- NE        faces 0..3: inner NE, NW, SW, SE
+    ///   | 5   / | \   4 |         faces 4..7: outer NE, NW, SW, SE
+    ///   |   /  1|0  \   |
+    ///   W ----- C ----- E
+    ///   |   \  2|3  /   |
+    ///   | 6   \ | /   7 |
+    ///  SW ----- S ----- SE
+    /// ```
+    pub fn octahedron() -> Self {
+        let (c, e, n, w, s) = ([0.5, 0.5], [1.0, 0.5], [0.5, 1.0], [0.0, 0.5], [0.5, 0.0]);
+        let (ne, nw, sw, se) = ([1.0, 1.0], [0.0, 1.0], [0.0, 0.0], [1.0, 0.0]);
+        let tri = |v0, v1, v2| UvTriangle { v: [v0, v1, v2] };
+        // All counter-clockwise in UV space, like the 2020 square root triangles.
+        let triangles = vec![
+            tri(n, c, e),   // 0 inner NE
+            tri(w, c, n),   // 1 inner NW
+            tri(s, c, w),   // 2 inner SW
+            tri(e, c, s),   // 3 inner SE
+            tri(e, ne, n),  // 4 outer NE
+            tri(n, nw, w),  // 5 outer NW
+            tri(w, sw, s),  // 6 outer SW
+            tri(s, se, e),  // 7 outer SE
+        ];
+        // Inner faces turn counter-clockwise around C: (v0, v1) is shared with the next quadrant
+        // counter-clockwise, (v1, v2) with the previous one. Outer faces: the other way round,
+        // through the folded square border.
+        let neighbors = (0..8u32)
+            .map(|i| {
+                let q = i % 4;
+                let (ccw, cw) = ((q + 1) % 4, (q + 3) % 4);
+                if i < 4 {
+                    Neighbors { prev: ccw, next: cw, twin: q + 4 }
+                } else {
+                    Neighbors { prev: cw + 4, next: ccw + 4, twin: q }
+                }
+            })
+            .collect();
+        Self { triangles, neighbors }
+    }
+}
+
+/// The bisectors of a base mesh in a CBT-managed pool.
+pub struct BisectorPool {
+    cbt: Cbt,
+    bisectors: wgpu::Buffer,
+    base_mesh: wgpu::Buffer,
+    base_depth: u32,
+}
+
+impl BisectorPool {
+    /// Pool of `2^depth` bisectors, initialized with the root bisectors of `mesh`: base triangle
+    /// `i` in slot `i`. The tree counts and the slot cache are valid after the first
+    /// [`Cbt::encode_reduction`] + [`Cbt::encode_update`].
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, depth: u32, mesh: &BaseMesh) -> Self {
+        let count = mesh.triangles.len() as u32;
+        assert_eq!(mesh.neighbors.len() as u32, count);
+        let cbt = Cbt::new(device, label, depth);
+        assert!(count <= cbt.capacity(), "base mesh larger than the pool");
+
+        let bisectors = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("{label}::bisectors")),
+            size: cbt.capacity() as u64 * size_of::<Bisector>() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let roots: Vec<Bisector> = (0..count)
+            .map(|i| {
+                let heap_id = mesh.root_heap_id(i);
+                let n = mesh.neighbors[i as usize];
+                Bisector {
+                    heap_id: [heap_id as u32, (heap_id >> 32) as u32],
+                    next: n.next,
+                    prev: n.prev,
+                    twin: n.twin,
+                    flags: 0,
+                }
+            })
+            .collect();
+        queue.write_buffer(&bisectors, 0, bytemuck::cast_slice(&roots));
+        cbt.write_bits(queue, 0..count);
+
+        let base_mesh = {
+            use wgpu::util::DeviceExt;
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(&format!("{label}::base_mesh")),
+                contents: bytemuck::cast_slice(&mesh.triangles),
+                usage: wgpu::BufferUsages::STORAGE,
+            })
+        };
+        Self { cbt, bisectors, base_mesh, base_depth: mesh.depth() }
+    }
+
+    pub fn cbt(&self) -> &Cbt {
+        &self.cbt
+    }
+
+    /// `array<Bisector>`, indexed by slot.
+    pub fn bisectors(&self) -> &wgpu::Buffer {
+        &self.bisectors
+    }
+
+    /// `array<UvTriangle>`, indexed by base triangle.
+    pub fn base_mesh(&self) -> &wgpu::Buffer {
+        &self.base_mesh
+    }
+
+    /// GPU memory of the pool (CBT, slot cache and bisectors), in bytes.
+    pub fn memory_size(&self) -> u64 {
+        self.cbt.memory_size() + self.bisectors.size() + self.base_mesh.size()
+    }
+
+    /// WGSL constants for modules including cbt.wgsl and bisector.wgsl.
+    pub fn defines(&self) -> String {
+        format!("{}\nconst BISECTOR_BASE_DEPTH: u32 = {}u;", self.cbt.defines(), self.base_depth)
+    }
+}
+
+/// CPU reference of `bisector_decode_triangle` (bisector.wgsl), in f64.
+pub fn decode_triangle(base: &UvTriangle, base_depth: u32, heap_id: u64) -> [[f64; 2]; 3] {
+    let depth = 63 - heap_id.leading_zeros() - base_depth;
+    let f = |v: [f32; 2]| [v[0] as f64, v[1] as f64];
+    let (mut v0, mut v1, mut v2) = (f(base.v[0]), f(base.v[1]), f(base.v[2]));
+    for i in (0..depth).rev() {
+        let m = [0.5 * (v0[0] + v2[0]), 0.5 * (v0[1] + v2[1])];
+        if (heap_id >> i) & 1 == 0 {
+            (v1, v2) = (m, v1);
+        } else {
+            (v0, v1) = (v1, m);
+        }
+    }
+    if depth % 2 == 1 { [v2, v1, v0] } else { [v0, v1, v2] }
+}
+
+#[cfg(test)]
+mod tests;

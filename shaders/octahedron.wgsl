@@ -140,7 +140,12 @@ fn compute_cbt_triangle_area_on_screen(heap_index: u32, mvp: mat4x4<f32>) -> f32
     let p0 = vec2<f32>(t[0][0], t[1][0]);
     let p1 = vec2<f32>(t[0][1], t[1][1]);
     let p2 = vec2<f32>(t[0][2], t[1][2]);
+    return triangle_area_on_screen(p0, p1, p2, mvp);
+}
 
+// Screen area (in NDC units) of a triangle given in octahedral map UV space, 0 if back
+// facing or out of the frustum.
+fn triangle_area_on_screen(p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>, mvp: mat4x4<f32>) -> f32 {
     let p0_proj = mvp * vec4<f32>(get_world_pos(p0), 1.0);
     let p1_proj = mvp * vec4<f32>(get_world_pos(p1), 1.0);
     let p2_proj = mvp * vec4<f32>(get_world_pos(p2), 1.0);

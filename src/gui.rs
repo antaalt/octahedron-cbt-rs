@@ -5,7 +5,7 @@ use winit::window::Window;
 
 use crate::renderer::{
     CBT_MAXIMUM_DEPTH, CBT_MINIMUM_DEPTH, DEBUG_FLAG_WIREFRAME, OCT_DEBUG_MODES, SHADING_DEBUG_MODES,
-    Settings,
+    Settings, Tessellation,
 };
 
 /// Frame statistics displayed in the panel.
@@ -136,6 +136,11 @@ fn settings_window(ctx: &egui::Context, settings: &mut Settings, stats: &FrameSt
             stats.frame_time_ms,
             1000.0 / stats.frame_time_ms
         ));
+
+        ui.separator();
+        ui.label("Tessellation");
+        ui.radio_value(&mut settings.tessellation, Tessellation::Leb2020, "CBT 2020 (square LEB)");
+        ui.radio_value(&mut settings.tessellation, Tessellation::Bisector2024, "CBT 2024 (bisectors, no subdivision yet)");
 
         ui.separator();
         ui.label(format!("Triangle count {}", stats.triangle_count));
