@@ -1,0 +1,189 @@
+//! Octahedron planet tessellated with a concurrent binary tree (CBT) + longest edge bisection.
+
+mod camera;
+mod gui;
+mod renderer;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use glam::Vec3;
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Window, WindowId};
+
+use camera::PlanetOrbitController;
+use gui::{FrameStats, Gui};
+use renderer::{PLANET_RADIUS, Renderer, Settings};
+
+/// How often the frame time shown in the UI is averaged.
+const FRAME_TIME_REFRESH: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct MouseState {
+    left: bool,
+    right: bool,
+    cursor: Option<(f64, f64)>,
+}
+
+struct State {
+    window: Arc<Window>,
+    renderer: Renderer,
+    gui: Gui,
+    camera: PlanetOrbitController,
+    settings: Settings,
+    mouse: MouseState,
+    last_frame: Instant,
+    frame_count: u32,
+    frame_time_accum: Duration,
+    frame_time_ms: f64,
+}
+
+#[derive(Default)]
+struct App {
+    state: Option<State>,
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.state.is_some() {
+            return;
+        }
+        let window = Arc::new(
+            event_loop
+                .create_window(
+                    Window::default_attributes()
+                        .with_title("Concurrent binary tree")
+                        .with_inner_size(winit::dpi::PhysicalSize::new(1280, 720)),
+                )
+                .expect("failed to create window"),
+        );
+        // Naga only compiles WGSL mesh shaders for Vulkan (the C++ version was Vulkan only too).
+        let mut instance_desc = wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(
+            event_loop.owned_display_handle(),
+        ));
+        instance_desc.backends = wgpu::Backends::VULKAN;
+        let instance = wgpu::Instance::new(instance_desc);
+        let renderer = pollster::block_on(Renderer::new(window.clone(), instance));
+        let gui = Gui::new(&window, renderer.device(), renderer.surface_format());
+
+        let mut camera = PlanetOrbitController::new(PLANET_RADIUS);
+        camera.set(Vec3::splat(-PLANET_RADIUS), Vec3::splat(PLANET_RADIUS));
+
+        self.state = Some(State {
+            window,
+            renderer,
+            gui,
+            camera,
+            settings: Settings::default(),
+            mouse: MouseState::default(),
+            last_frame: Instant::now(),
+            frame_count: 0,
+            frame_time_accum: Duration::ZERO,
+            frame_time_ms: 0.0,
+        });
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(state) = self.state.as_mut() else { return };
+
+        // egui gets the events first; the camera only gets what egui doesn't want
+        // (the C++ version checked ImGui's WantCaptureMouse / WantCaptureKeyboard).
+        let consumed_by_gui = state.gui.on_window_event(&state.window, &event);
+
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => state.renderer.resize(size.width, size.height),
+            WindowEvent::KeyboardInput { event, .. } if !consumed_by_gui => {
+                if event.state == ElementState::Pressed
+                    && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
+                {
+                    event_loop.exit();
+                }
+            }
+            WindowEvent::MouseInput { state: button_state, button, .. } => {
+                let pressed = button_state == ElementState::Pressed;
+                // Start camera drags only outside the UI, but always release them.
+                if pressed && (consumed_by_gui || state.gui.wants_pointer()) {
+                    return;
+                }
+                match button {
+                    MouseButton::Left => state.mouse.left = pressed,
+                    MouseButton::Right => state.mouse.right = pressed,
+                    _ => {}
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some((x, y)) = state.mouse.cursor {
+                    let (dx, dy) = ((position.x - x) as f32, (position.y - y) as f32);
+                    let (w, h) = (state.renderer.width() as f32, state.renderer.height() as f32);
+                    if state.mouse.left {
+                        state.camera.orbit(dx, dy, w, h);
+                    }
+                    if state.mouse.right {
+                        state.camera.look(dx, dy, w, h);
+                    }
+                }
+                state.mouse.cursor = Some((position.x, position.y));
+            }
+            WindowEvent::CursorLeft { .. } => state.mouse.cursor = None,
+            WindowEvent::MouseWheel { delta, .. } if !consumed_by_gui && !state.gui.wants_pointer() => {
+                let notches = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                };
+                state.camera.zoom(notches);
+            }
+            WindowEvent::RedrawRequested => state.frame(),
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(state) = self.state.as_ref() {
+            state.window.request_redraw();
+        }
+    }
+}
+
+impl State {
+    fn frame(&mut self) {
+        let now = Instant::now();
+        self.frame_time_accum += now - self.last_frame;
+        self.frame_count += 1;
+        self.last_frame = now;
+        if self.frame_time_accum >= FRAME_TIME_REFRESH {
+            self.frame_time_ms = self.frame_time_accum.as_secs_f64() * 1000.0 / self.frame_count as f64;
+            self.frame_count = 0;
+            self.frame_time_accum = Duration::ZERO;
+            log::debug!("{:.2} ms, {} triangles", self.frame_time_ms, self.renderer.node_count());
+        }
+
+        // UI first so its changes apply to this frame (as in the C++ onRender).
+        let stats = FrameStats {
+            frame_time_ms: self.frame_time_ms,
+            triangle_count: self.renderer.node_count(),
+        };
+        let gui_frame = self.gui.run(
+            &self.window,
+            self.renderer.device(),
+            self.renderer.queue(),
+            &mut self.settings,
+            &stats,
+        );
+
+        let gui = &mut self.gui;
+        self.renderer.render(self.camera.view(), &mut self.settings, |device, queue, encoder, target| {
+            gui.paint(gui_frame, device, queue, encoder, target);
+        });
+    }
+}
+
+fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,rust_cbt=info")).init();
+    let event_loop = EventLoop::new().expect("failed to create event loop");
+    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.run_app(&mut App::default()).expect("event loop error");
+}
