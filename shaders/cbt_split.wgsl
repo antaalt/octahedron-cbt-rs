@@ -1,4 +1,4 @@
-// Requires: common.wgsl, cbt.wgsl, leb.wgsl, octahedron.wgsl
+// Requires: common.wgsl, cbt.wgsl, cbt_leb.wgsl, leb.wgsl, octahedron.wgsl
 //
 // `CBT_SPLIT_PASS: bool` is injected by the Rust side (true = split pass, false = merge pass),
 // equivalent to the CBT_SPLIT_PASS / CBT_MERGE_PASS macros.
@@ -149,7 +149,7 @@ fn cbt_split_and_merge(
 ) {
     let leaf_node_count = heap_read(1u);
     // The dispatch is folded in 2D by the dispatcher.
-    let leaf_index = global_id.y * num_workgroups.x * DISPATCHER_THREAD_COUNT + global_id.x;
+    let leaf_index = cbt_thread_index(global_id, num_workgroups, DISPATCHER_THREAD_COUNT);
     if (leaf_index < leaf_node_count) {
         let heap_index = decode_cbt_heap_index(leaf_index);
         if (CBT_SPLIT_PASS) {

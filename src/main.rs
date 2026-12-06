@@ -1,6 +1,10 @@
 //! Octahedron planet tessellated with a concurrent binary tree (CBT) + longest edge bisection.
 
 mod camera;
+// The allocator half of the API is only used by the tests until step 2 of the CBT 2024 port.
+#[allow(dead_code)]
+mod cbt;
+mod gpu;
 mod gui;
 mod renderer;
 

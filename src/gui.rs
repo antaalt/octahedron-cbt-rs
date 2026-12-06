@@ -130,7 +130,7 @@ impl Gui {
 }
 
 fn settings_window(ctx: &egui::Context, settings: &mut Settings, stats: &FrameStats) {
-    egui::Window::new("Grass").show(ctx, |ui| {
+    egui::Window::new("CBT").show(ctx, |ui| {
         ui.label(format!(
             "{:.3} ms/frame ({:.1} FPS)",
             stats.frame_time_ms,

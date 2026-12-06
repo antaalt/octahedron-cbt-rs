@@ -2,7 +2,7 @@
 //! 1. `CBT::dispatch`  : 1 thread, writes the indirect dispatch size of the split/merge pass
 //!                       and the node count readback.
 //! 2. `CBT::split` or `CBT::merge` (ping-pong) : one thread per leaf, updates the leaf bitfield.
-//! 3. `CBT::reduce`    : sum reduction of the bitfield up to the root of the heap.
+//! 3. `CBT::reduce`    : sum reduction of the bitfield up to the root of the heap ([`Cbt`]).
 //! 4. `Octahedron`     : task + mesh + fragment pipeline (`draw_mesh_tasks(1, 1, 1)`); the task
 //!                       shader emits one 64-triangle mesh workgroup per 64 leaves.
 //!
@@ -19,6 +19,9 @@ use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
+use crate::cbt::{Cbt, SHADER_CBT};
+use crate::gpu::{self, bind_group, bind_group_layout, storage_binding, uniform_binding};
+
 pub const PLANET_RADIUS: f32 = 8192.0; // in meter
 
 /// Maximum depth of the CBT. Memory usage = 4 bytes << (depth + 1).
@@ -28,19 +31,6 @@ pub const CBT_MAXIMUM_DEPTH: u32 = 24;
 /// Min depth must be 4 to have an octahedron shape. But more make it more spherical.
 pub const CBT_MINIMUM_DEPTH: u32 = 6;
 
-const fn cbt_max_leaf_node_count() -> u32 {
-    1 << CBT_MAXIMUM_DEPTH
-}
-/// Number of nodes of the binary tree.
-const fn cbt_heap_count() -> u32 {
-    (1 << (CBT_MAXIMUM_DEPTH + 1)) - 1
-}
-
-// Must match cbt_reduction.wgsl
-const REDUCTION_GROUP_BIT: u32 = 8;
-const REDUCTION_GROUP_SIZE: u32 = 1 << REDUCTION_GROUP_BIT;
-const REDUCE_PASS_COUNT: u32 = CBT_MAXIMUM_DEPTH.div_ceil(REDUCTION_GROUP_BIT);
-
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 // ---------------------------------------------------------------------------------------------
@@ -48,11 +38,10 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 // ---------------------------------------------------------------------------------------------
 
 const SHADER_COMMON: &str = include_str!("../shaders/common.wgsl");
-const SHADER_CBT: &str = include_str!("../shaders/cbt.wgsl");
+const SHADER_CBT_LEB: &str = include_str!("../shaders/cbt_leb.wgsl");
 const SHADER_LEB: &str = include_str!("../shaders/leb.wgsl");
 const SHADER_OCTAHEDRON: &str = include_str!("../shaders/octahedron.wgsl");
 const SHADER_CBT_DISPATCHER: &str = include_str!("../shaders/cbt_dispatcher.wgsl");
-const SHADER_CBT_REDUCTION: &str = include_str!("../shaders/cbt_reduction.wgsl");
 const SHADER_CBT_SPLIT: &str = include_str!("../shaders/cbt_split.wgsl");
 const SHADER_OCTAHEDRON_RENDER: &str = include_str!("../shaders/octahedron_render.wgsl");
 
@@ -173,9 +162,7 @@ pub struct Renderer {
     cbt_split_pipeline: wgpu::ComputePipeline,
     cbt_merge_pipeline: wgpu::ComputePipeline,
     cbt_bind_group: wgpu::BindGroup,
-    cbt_reduction_pipeline: wgpu::ComputePipeline,
-    cbt_reduction_bind_group: wgpu::BindGroup,
-    cbt_reduction_stride: u32,
+    cbt: Cbt,
 
     camera_uniform_buffer: wgpu::Buffer,
     oct_uniform_buffer: wgpu::Buffer,
@@ -208,7 +195,7 @@ impl Renderer {
             .expect("no suitable GPU adapter");
         log::info!("Using adapter: {:?}", adapter.get_info());
 
-        let heap_size = (cbt_heap_count() as u64 + 1) * size_of::<u32>() as u64;
+        let heap_size = Cbt::heap_size_for_depth(CBT_MAXIMUM_DEPTH);
         let adapter_limits = adapter.limits();
         assert!(
             heap_size <= adapter_limits.max_storage_buffer_binding_size as u64
@@ -271,14 +258,14 @@ impl Renderer {
 
         // ------------------------------------------------------------------ Shaders
         let oct_source = shader_source(
-            &[SHADER_COMMON, SHADER_CBT, SHADER_LEB, SHADER_OCTAHEDRON, SHADER_OCTAHEDRON_RENDER],
+            &[SHADER_COMMON, SHADER_CBT, SHADER_CBT_LEB, SHADER_LEB, SHADER_OCTAHEDRON, SHADER_OCTAHEDRON_RENDER],
             &format!("const MAX_MESH_WORKGROUPS: u32 = {max_mesh_workgroups}u;"),
             "enable wgpu_mesh_shader;",
         );
         // SAFETY: as recommended for mesh shaders, skip runtime checks to avoid the costly
         // zero initialization of the mesh output workgroup memory. Heap indices are in range by
         // construction of the CBT and all loops terminate.
-        let oct_module = create_checked_shader(&device, "octahedron", || unsafe {
+        let oct_module = gpu::create_checked_shader(&device, "octahedron", || unsafe {
             device.create_shader_module_trusted(
                 wgpu::ShaderModuleDescriptor {
                     label: Some("octahedron"),
@@ -290,16 +277,10 @@ impl Renderer {
         let dispatcher_module = create_shader(
             &device,
             "cbt-dispatcher",
-            &[SHADER_COMMON, SHADER_CBT, SHADER_CBT_DISPATCHER],
+            &[SHADER_COMMON, SHADER_CBT, SHADER_CBT_LEB, SHADER_CBT_DISPATCHER],
             "",
         );
-        let reduction_module = create_shader(
-            &device,
-            "cbt-reduction",
-            &[SHADER_COMMON, SHADER_CBT, SHADER_CBT_REDUCTION],
-            "",
-        );
-        let split_parts = [SHADER_COMMON, SHADER_CBT, SHADER_LEB, SHADER_OCTAHEDRON, SHADER_CBT_SPLIT];
+        let split_parts = [SHADER_COMMON, SHADER_CBT, SHADER_CBT_LEB, SHADER_LEB, SHADER_OCTAHEDRON, SHADER_CBT_SPLIT];
         let split_module = create_shader(
             &device,
             "cbt-split",
@@ -344,35 +325,14 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
-        // +1 cuz tree heap index start at 1. Buffers are zero initialized by wgpu, so only
-        // the leaf bits of the initial subdivision (2^minDepth triangles) are uploaded.
-        let cbt_heap = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cbtHeap"),
-            size: heap_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        // CBT 2020: the bitfield is the triangulation. Initial subdivision: the 2^minDepth
+        // triangles of depth minDepth, i.e. one set bit every 2^(maxDepth - minDepth) leaves.
+        let cbt = Cbt::new(&device, "cbtHeap", CBT_MAXIMUM_DEPTH);
         let count = 1u32 << CBT_MINIMUM_DEPTH;
-        let offset = cbt_max_leaf_node_count() / count;
-        for i in 0..count {
-            let index = (1u64 << CBT_MAXIMUM_DEPTH) + (i * offset) as u64;
-            queue.write_buffer(&cbt_heap, index * 4, bytemuck::bytes_of(&1u32));
-        }
+        let offset = cbt.capacity() / count;
+        cbt.write_bits(&queue, (0..count).map(|i| i * offset));
+        let cbt_heap = cbt.heap();
 
-        // One uniform slot per reduction pass, selected with a dynamic offset
-        // (replaces the push constant of the C++ version).
-        let cbt_reduction_stride = device.limits().min_uniform_buffer_offset_alignment;
-        let mut reduction_params = vec![0u8; (cbt_reduction_stride * REDUCE_PASS_COUNT) as usize];
-        for i_pass in 0..REDUCE_PASS_COUNT {
-            let depth_to_reduce = CBT_MAXIMUM_DEPTH - i_pass * REDUCTION_GROUP_BIT;
-            let start = (i_pass * cbt_reduction_stride) as usize;
-            reduction_params[start..start + 4].copy_from_slice(&depth_to_reduce.to_ne_bytes());
-        }
-        let cbt_reduction_params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("CBTReductionParams"),
-            contents: &reduction_params,
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
 
         // ------------------------------------------------------------------ Layouts
         use wgpu::ShaderStages as S;
@@ -393,14 +353,6 @@ impl Renderer {
             &[
                 (S::COMPUTE, storage_binding(false)), // cbtHeap
                 (S::COMPUTE, uniform_binding(false)), // cbtUBO
-            ],
-        );
-        let reduction_layout = bind_group_layout(
-            &device,
-            "CbtReductionLayout",
-            &[
-                (S::COMPUTE, storage_binding(false)), // cbtHeap
-                (S::COMPUTE, uniform_binding(true)),  // depth to reduce
             ],
         );
         let dispatcher_layout = bind_group_layout(
@@ -457,24 +409,11 @@ impl Renderer {
         });
 
         let compute_pipeline = |label: &str, layout: &wgpu::BindGroupLayout, module: &wgpu::ShaderModule, entry: &str| {
-            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(label),
-                bind_group_layouts: &[Some(layout)],
-                immediate_size: 0,
-            });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pipeline_layout),
-                module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
+            gpu::compute_pipeline(&device, label, layout, module, entry)
         };
         let cbt_dispatcher_pipeline = compute_pipeline("CBTDispatcher", &dispatcher_layout, &dispatcher_module, "cbt_dispatcher");
         let cbt_split_pipeline = compute_pipeline("CBTSplit", &cbt_layout, &split_module, "cbt_split_and_merge");
         let cbt_merge_pipeline = compute_pipeline("CBTMerge", &cbt_layout, &merge_module, "cbt_split_and_merge");
-        let cbt_reduction_pipeline = compute_pipeline("CBT", &reduction_layout, &reduction_module, "cbt_heap_reduction");
 
         // ------------------------------------------------------------------ Bind groups
         let oct_bind_group = bind_group(
@@ -493,19 +432,6 @@ impl Renderer {
             "CbtSet",
             &cbt_layout,
             &[cbt_heap.as_entire_binding(), cbt_uniform_buffer.as_entire_binding()],
-        );
-        let cbt_reduction_bind_group = bind_group(
-            &device,
-            "CbtReductionSet",
-            &reduction_layout,
-            &[
-                cbt_heap.as_entire_binding(),
-                wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &cbt_reduction_params_buffer,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(16),
-                }),
-            ],
         );
         let cbt_dispatcher_bind_group = bind_group(
             &device,
@@ -531,9 +457,7 @@ impl Renderer {
             cbt_split_pipeline,
             cbt_merge_pipeline,
             cbt_bind_group,
-            cbt_reduction_pipeline,
-            cbt_reduction_bind_group,
-            cbt_reduction_stride,
+            cbt,
             camera_uniform_buffer,
             oct_uniform_buffer,
             shading_uniform_buffer,
@@ -685,14 +609,7 @@ impl Renderer {
             settings.step_requested = false;
 
             // wgpu inserts the storage barriers between dispatches of a compute pass.
-            pass.push_debug_group("CBT::reduce");
-            pass.set_pipeline(&self.cbt_reduction_pipeline);
-            for i_pass in 0..REDUCE_PASS_COUNT {
-                let depth_to_reduce = CBT_MAXIMUM_DEPTH - i_pass * REDUCTION_GROUP_BIT;
-                pass.set_bind_group(0, &self.cbt_reduction_bind_group, &[i_pass * self.cbt_reduction_stride]);
-                pass.dispatch_workgroups((1u32 << (depth_to_reduce - 1)).div_ceil(REDUCTION_GROUP_SIZE), 1, 1);
-            }
-            pass.pop_debug_group();
+            self.cbt.encode_reduction(&mut pass);
         }
 
         let start_readback = !self.readback_pending;
@@ -754,47 +671,22 @@ impl Renderer {
 // Helpers
 // ---------------------------------------------------------------------------------------------
 
-/// Concatenates the WGSL parts. `directives` (`enable ...;`) must come first in a module.
+/// WGSL constants shared by every renderer module (the C++ shader macros).
+fn renderer_defines(extra: &str) -> String {
+    format!(
+        "const PLANET_RADIUS: f32 = {PLANET_RADIUS:?};
+const CBT_MAXIMUM_DEPTH: u32 = {CBT_MAXIMUM_DEPTH}u;
+const CBT_DEPTH: u32 = {CBT_MAXIMUM_DEPTH}u;
+{extra}"
+    )
+}
+
 fn shader_source(parts: &[&str], defines: &str, directives: &str) -> String {
-    // Equivalent of the C++ macros PLANET_RADIUS / CBT_MAXIMUM_DEPTH (+ per-shader defines).
-    let mut source = format!(
-        "{directives}\nconst PLANET_RADIUS: f32 = {PLANET_RADIUS:?};\nconst CBT_MAXIMUM_DEPTH: u32 = {CBT_MAXIMUM_DEPTH}u;\n{defines}\n"
-    );
-    for part in parts {
-        source.push_str(part);
-        source.push('\n');
-    }
-    source
+    gpu::shader_source(parts, &renderer_defines(defines), directives)
 }
 
 fn create_shader(device: &wgpu::Device, label: &str, parts: &[&str], defines: &str) -> wgpu::ShaderModule {
-    create_checked_shader(device, label, || {
-        device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(shader_source(parts, defines, ""))),
-        })
-    })
-}
-
-/// Creates a shader module and panics with the full compiler messages (line numbers refer to
-/// the concatenated source) instead of wgpu's generic "parsing error".
-fn create_checked_shader(
-    device: &wgpu::Device,
-    label: &str,
-    create: impl FnOnce() -> wgpu::ShaderModule,
-) -> wgpu::ShaderModule {
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let module = create();
-    let error = pollster::block_on(scope.pop());
-    let info = pollster::block_on(module.get_compilation_info());
-    for message in &info.messages {
-        let line = message.location.map(|l| l.line_number).unwrap_or(0);
-        log::error!("shader '{label}' line {line}: {}", message.message);
-    }
-    if let Some(error) = error {
-        panic!("failed to compile shader '{label}': {error}");
-    }
-    module
+    gpu::create_shader(device, label, parts, &renderer_defines(defines))
 }
 
 fn create_depth_target(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
@@ -810,62 +702,4 @@ fn create_depth_target(device: &wgpu::Device, width: u32, height: u32) -> wgpu::
             view_formats: &[],
         })
         .create_view(&Default::default())
-}
-
-fn uniform_binding(has_dynamic_offset: bool) -> wgpu::BindingType {
-    wgpu::BindingType::Buffer {
-        ty: wgpu::BufferBindingType::Uniform,
-        has_dynamic_offset,
-        min_binding_size: None,
-    }
-}
-
-fn storage_binding(read_only: bool) -> wgpu::BindingType {
-    wgpu::BindingType::Buffer {
-        ty: wgpu::BufferBindingType::Storage { read_only },
-        has_dynamic_offset: false,
-        min_binding_size: None,
-    }
-}
-
-fn bind_group_layout(
-    device: &wgpu::Device,
-    label: &str,
-    bindings: &[(wgpu::ShaderStages, wgpu::BindingType)],
-) -> wgpu::BindGroupLayout {
-    let entries: Vec<_> = bindings
-        .iter()
-        .enumerate()
-        .map(|(i, (visibility, ty))| wgpu::BindGroupLayoutEntry {
-            binding: i as u32,
-            visibility: *visibility,
-            ty: *ty,
-            count: None,
-        })
-        .collect();
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some(label),
-        entries: &entries,
-    })
-}
-
-fn bind_group(
-    device: &wgpu::Device,
-    label: &str,
-    layout: &wgpu::BindGroupLayout,
-    resources: &[wgpu::BindingResource],
-) -> wgpu::BindGroup {
-    let entries: Vec<_> = resources
-        .iter()
-        .enumerate()
-        .map(|(i, resource)| wgpu::BindGroupEntry {
-            binding: i as u32,
-            resource: resource.clone(),
-        })
-        .collect();
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some(label),
-        layout,
-        entries: &entries,
-    })
 }

@@ -1,4 +1,4 @@
-// Requires: common.wgsl, cbt.wgsl, leb.wgsl, octahedron.wgsl
+// Requires: common.wgsl, cbt.wgsl, cbt_leb.wgsl, leb.wgsl, octahedron.wgsl
 // Requires the EXPERIMENTAL_MESH_SHADER and SHADER_BARYCENTRICS features
 // (`enable wgpu_mesh_shader;` is prepended by the Rust side, directives must come first).
 

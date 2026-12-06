@@ -1,4 +1,4 @@
-// Requires: common.wgsl, cbt.wgsl
+// Requires: cbt.wgsl
 //
 // Sum-reduces the leaf bitfield (deepest heap level) up to the root, `REDUCTION_GROUP_BIT`
 // levels per dispatch. The C++ version used 1024-wide groups (push constant for the depth);
@@ -31,8 +31,8 @@ fn cbt_heap_reduction(
         let out_local = group_id.x * stride + local_id.x;
         // Second test: don't write past the level when it is smaller than a group.
         if (local_id.x < stride && out_local < (1u << out_depth)) {
-            let in_heap_offset = get_heap_offset(depth_to_reduce - i_local_depth) + group_id.x * stride * 2u;
-            let out_heap_offset = get_heap_offset(out_depth) + group_id.x * stride;
+            let in_heap_offset = cbt_heap_offset(depth_to_reduce - i_local_depth) + group_id.x * stride * 2u;
+            let out_heap_offset = cbt_heap_offset(out_depth) + group_id.x * stride;
             u_heap[out_heap_offset + local_id.x] =
                 u_heap[in_heap_offset + local_id.x * 2u + 0u] +
                 u_heap[in_heap_offset + local_id.x * 2u + 1u];
