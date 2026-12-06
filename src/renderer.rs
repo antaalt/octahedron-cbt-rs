@@ -43,6 +43,11 @@ pub const CBT_MAXIMUM_DEPTH: u32 = 24;
 pub const CBT_MINIMUM_DEPTH: u32 = 6;
 /// CBT 2024: the pool holds 2^depth bisectors (262,144), whatever their subdivision depth.
 pub const BISECTOR_POOL_DEPTH: u32 = 18;
+/// CBT 2024: maximum subdivision depth (same convention as the 2020 heap depth: octahedron
+/// faces at 3). The 64-bit heap IDs allow 62, but it's not useful past f32 precision: at depth
+/// 40, triangle legs are ~3.5 cm on the 8 km planet, about the 0.1 m near plane; past ~48 the
+/// f32 UV of the vertices (and the world positions, 1 mm apart at the radius) no longer resolve.
+pub const BISECTOR_MAXIMUM_DEPTH: u32 = 40;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -129,7 +134,10 @@ pub struct Settings {
     pub sun_dir_ratio: f32,
     pub sun_dir: Vec3,
     pub pixel_per_triangle: f32,
+    /// CBT 2020 maximum depth (bounded by the heap, [`CBT_MAXIMUM_DEPTH`]).
     pub max_depth: u32,
+    /// CBT 2024 maximum depth (bounded by [`BISECTOR_MAXIMUM_DEPTH`]).
+    pub bisector_max_depth: u32,
     pub step_by_step: bool,
     pub step_requested: bool,
     pub split_enabled: bool,
@@ -149,6 +157,7 @@ impl Default for Settings {
             sun_dir: Vec3::Z,
             pixel_per_triangle: 50.0,
             max_depth: 22.min(CBT_MAXIMUM_DEPTH),
+            bisector_max_depth: 32.min(BISECTOR_MAXIMUM_DEPTH),
             step_by_step: false,
             step_requested: false,
             split_enabled: true,
@@ -621,7 +630,10 @@ impl Renderer {
             width: self.config.width,
             height: self.config.height,
             pixel_per_triangle: settings.pixel_per_triangle,
-            max_depth: settings.max_depth,
+            max_depth: match settings.tessellation {
+                Tessellation::Leb2020 => settings.max_depth,
+                Tessellation::Bisector2024 => settings.bisector_max_depth,
+            },
         };
         self.queue.write_buffer(&self.camera_uniform_buffer, 0, bytemuck::bytes_of(&camera));
         self.queue.write_buffer(&self.oct_uniform_buffer, 0, bytemuck::bytes_of(&oct));

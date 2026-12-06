@@ -4,7 +4,7 @@ use winit::event::WindowEvent;
 use winit::window::Window;
 
 use crate::renderer::{
-    CBT_MAXIMUM_DEPTH, CBT_MINIMUM_DEPTH, DEBUG_FLAG_WIREFRAME, OCT_DEBUG_MODES, SHADING_DEBUG_MODES,
+    BISECTOR_MAXIMUM_DEPTH, BISECTOR_POOL_DEPTH, CBT_MAXIMUM_DEPTH, CBT_MINIMUM_DEPTH, DEBUG_FLAG_WIREFRAME, OCT_DEBUG_MODES, SHADING_DEBUG_MODES,
     Settings, Tessellation,
 };
 
@@ -149,11 +149,22 @@ fn settings_window(ctx: &egui::Context, settings: &mut Settings, stats: &FrameSt
         ui.label(format!("Triangle count {}", stats.triangle_count));
         // This target area should be screen dependant and not an arbitrary value.
         ui.add(egui::Slider::new(&mut settings.pixel_per_triangle, 10.0..=1000.0).text("Pixel per triangle"));
-        ui.add(
-            egui::Slider::new(&mut settings.max_depth, CBT_MINIMUM_DEPTH..=CBT_MAXIMUM_DEPTH)
-                .text("Maximum depth per triangle"),
-        );
-        ui.label(format!("Heap size: {} bytes", (1u64 << (settings.max_depth + 1)) * 4));
+        match settings.tessellation {
+            Tessellation::Leb2020 => {
+                ui.add(
+                    egui::Slider::new(&mut settings.max_depth, CBT_MINIMUM_DEPTH..=CBT_MAXIMUM_DEPTH)
+                        .text("Maximum depth per triangle"),
+                );
+                ui.label(format!("Heap size: {} bytes", (1u64 << (settings.max_depth + 1)) * 4));
+            }
+            Tessellation::Bisector2024 => {
+                ui.add(
+                    egui::Slider::new(&mut settings.bisector_max_depth, CBT_MINIMUM_DEPTH..=BISECTOR_MAXIMUM_DEPTH)
+                        .text("Maximum depth per triangle"),
+                );
+                ui.label(format!("Pool: {} bisectors", 1u32 << BISECTOR_POOL_DEPTH));
+            }
+        }
 
         ui.separator();
         ui.label("Oct debug mode");
