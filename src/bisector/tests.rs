@@ -289,13 +289,42 @@ fn check_conforming(mesh: &BaseMesh, state: &PoolState) {
     assert!((total_area - 1.0).abs() < 1e-9, "the bisectors tile the UV square: {total_area}");
 }
 
-/// Replaces the commands: BISECTOR_REQUEST_SPLIT on `requests`, 0 elsewhere.
-fn request_splits(gpu: &crate::test_gpu::Gpu, pool: &BisectorPool, requests: &[u32]) {
+/// Replaces the commands: `bits` on each `(slot, bits)`, 0 elsewhere.
+fn request(gpu: &crate::test_gpu::Gpu, pool: &BisectorPool, requests: impl IntoIterator<Item = (u32, u32)>) {
     let mut commands = vec![0u32; pool.cbt().capacity() as usize];
-    for &s in requests {
-        commands[s as usize] = BISECTOR_REQUEST_SPLIT;
+    for (s, bits) in requests {
+        commands[s as usize] |= bits;
     }
     gpu.queue.write_buffer(pool.commands(), 0, bytemuck::cast_slice(&commands));
+}
+
+/// Replaces the commands: BISECTOR_REQUEST_SPLIT on `requests`, 0 elsewhere.
+fn request_splits(gpu: &crate::test_gpu::Gpu, pool: &BisectorPool, requests: &[u32]) {
+    request(gpu, pool, requests.iter().map(|&s| (s, BISECTOR_REQUEST_SPLIT)));
+}
+
+fn merge_round(gpu: &crate::test_gpu::Gpu, pool: &BisectorPool) {
+    gpu.submit(|encoder| {
+        pool.encode_merge_round(&mut encoder.begin_compute_pass(&Default::default()));
+        pool.cbt().encode_update(&mut encoder.begin_compute_pass(&Default::default()));
+    });
+}
+
+/// The active bisectors are exactly the base mesh (whatever their slots).
+fn assert_is_base_mesh(mesh: &BaseMesh, state: &PoolState) {
+    assert_eq!(state.active.len(), mesh.triangles.len());
+    let heap_id = |s: u32| state.bisectors[s as usize].heap_id();
+    for &slot in &state.active {
+        let b = state.bisectors[slot as usize];
+        let i = (b.heap_id() - (1 << mesh.depth())) as usize;
+        let n = mesh.neighbors[i];
+        let root = |k: u32| mesh.root_heap_id(k);
+        assert_eq!(
+            (heap_id(b.next), heap_id(b.prev), heap_id(b.twin)),
+            (root(n.next), root(n.prev), root(n.twin)),
+            "base triangle {i}"
+        );
+    }
 }
 
 fn split_rounds(gpu: &crate::test_gpu::Gpu, pool: &BisectorPool, rounds: u32) {
@@ -414,4 +443,120 @@ fn split_propagates_to_coarser_twin() {
     check_conforming(&mesh, &state);
     assert!(!state.active.iter().any(|&s| state.bisectors[s as usize].heap_id() == 16));
     assert_eq!(state.active.len(), 14);
+}
+
+// ---------------------------------------------------------------------------- Merge
+
+fn split_face_0(gpu: &crate::test_gpu::Gpu, pool: &BisectorPool) -> PoolState {
+    request_splits(gpu, pool, &[0]);
+    split_rounds(gpu, pool, 1);
+    let state = read_pool(gpu, pool);
+    assert_eq!(state.active.len(), 10);
+    state
+}
+
+#[test]
+fn merge_restores_the_split_diamond() {
+    let Some(gpu) = gpu() else { return };
+    let mesh = BaseMesh::octahedron();
+    let pool = BisectorPool::new(&gpu.device, &gpu.queue, "test", 8, &mesh);
+    let state = split_face_0(&gpu, &pool);
+    let children: Vec<u32> = state.active.iter().copied().filter(|&s| s >= 8).collect();
+    assert_eq!(children.len(), 4);
+    request(&gpu, &pool, children.iter().map(|&s| (s, BISECTOR_REQUEST_MERGE)));
+    merge_round(&gpu, &pool);
+    let state = read_pool(&gpu, &pool);
+    check_conforming(&mesh, &state);
+    assert_is_base_mesh(&mesh, &state);
+    let allocator = gpu.read_u32(pool.cbt().allocator());
+    assert_eq!((allocator[1], allocator[2]), (256 - 8, 8), "released slots are free again after the update");
+}
+
+#[test]
+fn merge_needs_the_whole_group() {
+    let Some(gpu) = gpu() else { return };
+    let mesh = BaseMesh::octahedron();
+    let pool = BisectorPool::new(&gpu.device, &gpu.queue, "test", 8, &mesh);
+    let state = split_face_0(&gpu, &pool);
+    let children: Vec<u32> = state.active.iter().copied().filter(|&s| s >= 8).collect();
+    for skipped in 0..4 {
+        let requests = children.iter().enumerate().filter(|(k, _)| *k != skipped).map(|(_, &s)| (s, BISECTOR_REQUEST_MERGE));
+        request(&gpu, &pool, requests);
+        merge_round(&gpu, &pool);
+        assert_eq!(read_pool(&gpu, &pool).active.len(), 10, "3 of 4 children must not merge");
+    }
+}
+
+/// A merge whose restored parent would have to split again (an outer neighbor requests a
+/// split) is skipped.
+#[test]
+fn merge_is_blocked_by_a_split_request() {
+    let Some(gpu) = gpu() else { return };
+    let mesh = BaseMesh::octahedron();
+    let pool = BisectorPool::new(&gpu.device, &gpu.queue, "test", 8, &mesh);
+    let state = split_face_0(&gpu, &pool);
+    let children: Vec<u32> = state.active.iter().copied().filter(|&s| s >= 8).collect();
+    // Face 1 is across the longest edge of face 0's first child.
+    let requests = children.iter().map(|&s| (s, BISECTOR_REQUEST_MERGE)).chain([(1, BISECTOR_REQUEST_SPLIT)]);
+    request(&gpu, &pool, requests);
+    merge_round(&gpu, &pool);
+    let state = read_pool(&gpu, &pool);
+    assert_eq!(state.active.len(), 10);
+    check_conforming(&mesh, &state);
+}
+
+/// Random splits and merges: conforming at every step, and merging everything gives back the
+/// base mesh.
+#[test]
+fn random_split_and_merge_stay_conforming() {
+    let Some(gpu) = gpu() else { return };
+    let mesh = BaseMesh::octahedron();
+    let pool = BisectorPool::new(&gpu.device, &gpu.queue, "test", 16, &mesh);
+    let mut rng = 0x1F12_3BB5u32;
+    let mut random = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        rng
+    };
+    let mut state = read_pool(&gpu, &pool);
+    let mut merged_any = false;
+    for iteration in 0..30 {
+        let split_percent = if iteration < 8 { 50 } else { 10 };
+        let requests: Vec<u32> = state.active.iter().copied().filter(|_| random() % 100 < split_percent).collect();
+        request_splits(&gpu, &pool, &requests);
+        split_rounds(&gpu, &pool, 4);
+        state = read_pool(&gpu, &pool);
+        check_conforming(&mesh, &state);
+
+        // Merge requests on most bisectors, a few split requests to block some of them.
+        let before = state.active.len();
+        request(
+            &gpu,
+            &pool,
+            state.active.iter().map(|&s| match random() % 100 {
+                0..=4 => (s, BISECTOR_REQUEST_SPLIT),
+                5..=29 => (s, 0),
+                _ => (s, BISECTOR_REQUEST_MERGE),
+            }),
+        );
+        merge_round(&gpu, &pool);
+        state = read_pool(&gpu, &pool);
+        check_conforming(&mesh, &state);
+        assert!(state.active.len() <= before && (before - state.active.len()) % 2 == 0, "a merge removes 2 bisectors");
+        merged_any |= state.active.len() < before;
+    }
+    assert!(merged_any);
+
+    // Merge everything: one level per round.
+    for _ in 0..64 {
+        request(&gpu, &pool, state.active.iter().map(|&s| (s, BISECTOR_REQUEST_MERGE)));
+        merge_round(&gpu, &pool);
+        state = read_pool(&gpu, &pool);
+        check_conforming(&mesh, &state);
+        if state.active.len() == 8 {
+            break;
+        }
+    }
+    assert_is_base_mesh(&mesh, &state);
 }

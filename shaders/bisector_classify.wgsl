@@ -1,6 +1,7 @@
-// CBT 2024 classification: requests the split of the bisectors that cover too many pixels.
+// CBT 2024 classification: requests the split of the bisectors that cover too many pixels and
+// the merge of those that cover too few.
 // Requires: common.wgsl, leb.wgsl, octahedron.wgsl, cbt.wgsl, cbt_leb.wgsl (CbtUniformBuffer),
-// bisector.wgsl
+// bisector.wgsl. Requires BISECTOR_MIN_DEPTH (injected).
 //
 // One thread per active slot (indirect dispatch from `Cbt::active_dispatch_args`), run before
 // each split round: requests accumulate over the rounds of a frame (see bisector_split.wgsl).
@@ -19,17 +20,36 @@ fn ndc_area_to_pixels(area: f32) -> f32 {
     return area * f32(u_cbt.width) * f32(u_cbt.height) * 0.5;
 }
 
-fn should_split(heap_id: vec2<u32>) -> bool {
-    // Same depth convention as the 2020 heap index: the octahedron faces are at depth 3, like
-    // the triangles of the square of the same area.
-    let depth = heap_id_msb(heap_id);
-    if (depth >= min(u_cbt.max_depth, 62u)) {
-        return false;
-    }
+fn screen_area(heap_id: vec2<u32>) -> f32 {
     let t = bisector_decode_triangle(heap_id, u_base_mesh[bisector_base_index(heap_id)]);
-    let area = triangle_area_on_screen(t.v0, t.v1, t.v2, u_cbt.view_projection * S_MODEL);
-    // Split when the children would still be larger than the target.
-    return ndc_area_to_pixels(area * 0.5) > u_cbt.pixel_per_triangle;
+    return triangle_area_on_screen(t.v0, t.v1, t.v2, u_cbt.view_projection * S_MODEL);
+}
+
+// Command bits for a bisector. Depth uses the convention of the 2020 heap index: the
+// octahedron faces are at depth 3, like the triangles of the square of the same area.
+//
+// Hysteresis: split when the children would still be larger than the target (area > 2
+// targets), merge when the parent would be smaller than it (about area < target / 2): a split
+// is never undone by a merge with the same view, nor the reverse.
+fn classify(heap_id: vec2<u32>) -> u32 {
+    let depth = heap_id_msb(heap_id);
+    let max_depth = min(u_cbt.max_depth, 62u);
+    if (depth < BISECTOR_MIN_DEPTH) {
+        // Always subdivided down to the minimum depth, for a round planet.
+        return BISECTOR_REQUEST_SPLIT;
+    }
+    if (depth > max_depth) {
+        return select(0u, BISECTOR_REQUEST_MERGE, depth > BISECTOR_MIN_DEPTH);
+    }
+    if (depth < max_depth && ndc_area_to_pixels(screen_area(heap_id) * 0.5) > u_cbt.pixel_per_triangle) {
+        return BISECTOR_REQUEST_SPLIT;
+    }
+    // The parent's actual area: the projection is not linear.
+    let parent_area = screen_area(heap_id_shift_right(heap_id, 1u));
+    if (depth > BISECTOR_MIN_DEPTH && ndc_area_to_pixels(parent_area) < u_cbt.pixel_per_triangle) {
+        return BISECTOR_REQUEST_MERGE;
+    }
+    return 0u;
 }
 
 @compute @workgroup_size(CBT_ACTIVE_GROUP_SIZE)
@@ -42,7 +62,8 @@ fn bisector_classify(
         return;
     }
     let slot = u_slots[thread];
-    if (should_split(u_bisectors[slot].heap_id)) {
-        atomicOr(&u_commands[slot], BISECTOR_REQUEST_SPLIT);
+    let command = classify(u_bisectors[slot].heap_id);
+    if (command != 0u) {
+        atomicOr(&u_commands[slot], command);
     }
 }

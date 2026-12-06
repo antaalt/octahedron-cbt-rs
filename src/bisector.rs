@@ -9,9 +9,11 @@ use crate::gpu;
 
 pub const SHADER_BISECTOR: &str = include_str!("../shaders/bisector.wgsl");
 const SHADER_BISECTOR_SPLIT: &str = include_str!("../shaders/bisector_split.wgsl");
+const SHADER_BISECTOR_MERGE: &str = include_str!("../shaders/bisector_merge.wgsl");
 
 /// Command bits of [`BisectorPool::commands`] (bisector.wgsl).
 pub const BISECTOR_REQUEST_SPLIT: u32 = 1;
+pub const BISECTOR_REQUEST_MERGE: u32 = 4;
 
 /// No neighbor (mesh boundary).
 pub const BISECTOR_NONE: u32 = u32::MAX;
@@ -121,12 +123,15 @@ impl BaseMesh {
     }
 }
 
-/// The bisectors of a base mesh in a CBT-managed pool, and their conforming split.
+/// The bisectors of a base mesh in a CBT-managed pool, and their conforming split and merge.
 ///
-/// Per frame (see bisector_split.wgsl):
+/// Per frame (see bisector_split.wgsl and bisector_merge.wgsl):
 /// ```text
 /// pass     encode_clear_commands
-/// repeat   pass: <classification: sets BISECTOR_REQUEST_SPLIT in commands()>
+/// merge    pass: <classification: sets BISECTOR_REQUEST_SPLIT / _MERGE in commands()>
+///               encode_merge_round   (propagate, merge decide, merge apply, CBT reduction)
+///          pass: cbt().encode_update
+/// repeat   pass: <classification>
 ///               encode_split_round   (propagate, decide, allocate, link, CBT reduction)
 ///          pass: cbt().encode_update
 /// ```
@@ -144,6 +149,8 @@ pub struct BisectorPool {
     decide_pipeline: wgpu::ComputePipeline,
     allocate_pipeline: wgpu::ComputePipeline,
     link_pipeline: wgpu::ComputePipeline,
+    merge_decide_pipeline: wgpu::ComputePipeline,
+    merge_apply_pipeline: wgpu::ComputePipeline,
 }
 
 impl BisectorPool {
@@ -203,7 +210,7 @@ impl BisectorPool {
         let module = gpu::create_shader(
             device,
             "bisector-split",
-            &[SHADER_CBT, SHADER_CBT_ALLOCATOR, SHADER_BISECTOR, SHADER_BISECTOR_SPLIT],
+            &[SHADER_CBT, SHADER_CBT_ALLOCATOR, SHADER_BISECTOR, SHADER_BISECTOR_SPLIT, SHADER_BISECTOR_MERGE],
             &defines,
         );
         let layout = gpu::bind_group_layout(
@@ -239,6 +246,8 @@ impl BisectorPool {
             decide_pipeline: pipeline("bisector_decide"),
             allocate_pipeline: pipeline("bisector_allocate"),
             link_pipeline: pipeline("bisector_link"),
+            merge_decide_pipeline: pipeline("bisector_merge_decide"),
+            merge_apply_pipeline: pipeline("bisector_merge_apply"),
             split_bind_group,
             cbt,
             bisectors,
@@ -275,6 +284,20 @@ impl BisectorPool {
         pass.push_debug_group("Bisectors::split");
         pass.set_bind_group(0, &self.split_bind_group, &[]);
         for pipeline in [&self.propagate_pipeline, &self.decide_pipeline, &self.allocate_pipeline, &self.link_pipeline] {
+            pass.set_pipeline(pipeline);
+            pass.dispatch_workgroups_indirect(self.cbt.active_dispatch_args(), 0);
+        }
+        pass.pop_debug_group();
+        self.cbt.encode_reduction(pass);
+    }
+
+    /// One merge round over the requests in [`BisectorPool::commands`], then the CBT reduction.
+    /// Encode `cbt().encode_update` in the next pass. Run it before the split rounds of the
+    /// frame: the split requests (and their propagation) block the merges that they would undo.
+    pub fn encode_merge_round(&self, pass: &mut wgpu::ComputePass) {
+        pass.push_debug_group("Bisectors::merge");
+        pass.set_bind_group(0, &self.split_bind_group, &[]);
+        for pipeline in [&self.propagate_pipeline, &self.merge_decide_pipeline, &self.merge_apply_pipeline] {
             pass.set_pipeline(pipeline);
             pass.dispatch_workgroups_indirect(self.cbt.active_dispatch_args(), 0);
         }

@@ -8,11 +8,13 @@
 //! 4. `Octahedron`     : task + mesh + fragment pipeline (`draw_mesh_tasks(1, 1, 1)`); the task
 //!                       shader emits one 64-triangle mesh workgroup per 64 leaves.
 //!
-//! **CBT 2024** ([`Tessellation::Bisector2024`], step 3: split only), per frame:
-//! 1. `Bisectors::clear`: clears the split requests of the [`BisectorPool`].
-//! 2. [`Settings::split_rounds`] times: `Bisectors::classify` (screen area), then a split round
-//!    (propagate, decide, allocate, link, CBT reduction) and the CBT update (slot cache).
-//! 3. `Octahedron`: same pipeline, one triangle per active slot of the pool.
+//! **CBT 2024** ([`Tessellation::Bisector2024`]), per frame:
+//! 1. `Bisectors::clear`: clears the split / merge requests of the [`BisectorPool`].
+//! 2. `Bisectors::merge`: `Bisectors::classify` (screen area), then a merge round (propagate,
+//!    merge decide, merge apply, CBT reduction) and the CBT update (slot cache).
+//! 3. [`Settings::split_rounds`] times: classify, then a split round (propagate, decide,
+//!    allocate, link, CBT reduction) and the CBT update.
+//! 4. `Octahedron`: same pipeline, one triangle per active slot of the pool.
 //!
 //! Like the C++ version this requires mesh shaders and fragment barycentrics, i.e. the
 //! `EXPERIMENTAL_MESH_SHADER` and `SHADER_BARYCENTRICS` wgpu features on the Vulkan backend
@@ -313,7 +315,7 @@ impl Renderer {
             &device,
             "bisector-classify",
             &[SHADER_COMMON, SHADER_LEB, SHADER_OCTAHEDRON, SHADER_CBT, SHADER_CBT_LEB, SHADER_BISECTOR, SHADER_BISECTOR_CLASSIFY],
-            &bisector_pool.defines(),
+            &format!("{}\nconst BISECTOR_MIN_DEPTH: u32 = {CBT_MINIMUM_DEPTH}u;", bisector_pool.defines()),
         );
         let dispatcher_module = create_shader(
             &device,
@@ -744,27 +746,35 @@ impl Renderer {
         }
     }
 
-    /// CBT 2024: split rounds (no merge yet, step 3). The leaf count readback is the
+    /// CBT 2024: one merge round, then the split rounds. The leaf count readback is the
     /// allocator's active count.
     fn encode_bisector_2024(&mut self, encoder: &mut wgpu::CommandEncoder, settings: &mut Settings, start_readback: bool) {
         let pool = &self.bisector_pool;
         let debug_run = !settings.step_by_step || settings.step_requested;
         settings.step_requested = false;
-        if debug_run && settings.split_enabled {
+        if debug_run && (settings.split_enabled || settings.merge_enabled) {
             pool.encode_clear_commands(&mut encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("Bisectors::clear"),
                 timestamp_writes: None,
             }));
-            for _ in 0..settings.split_rounds {
+            // Merge first: it is blocked by the split requests of the same classification.
+            let merge_rounds = u32::from(settings.merge_enabled);
+            let split_rounds = if settings.split_enabled { settings.split_rounds } else { 0 };
+            for round in 0..merge_rounds + split_rounds {
+                let merge = round < merge_rounds;
                 {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("Bisectors::split"),
+                        label: Some(if merge { "Bisectors::merge" } else { "Bisectors::split" }),
                         timestamp_writes: None,
                     });
                     pass.set_pipeline(&self.classify_pipeline);
                     pass.set_bind_group(0, &self.classify_bind_group, &[]);
                     pass.dispatch_workgroups_indirect(pool.cbt().active_dispatch_args(), 0);
-                    pool.encode_split_round(&mut pass);
+                    if merge {
+                        pool.encode_merge_round(&mut pass);
+                    } else {
+                        pool.encode_split_round(&mut pass);
+                    }
                 }
                 // Own pass: writes the indirect arguments of the next round.
                 pool.cbt().encode_update(&mut encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {

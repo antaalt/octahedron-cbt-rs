@@ -25,6 +25,12 @@ const BISECTOR_NONE: u32 = 0xFFFFFFFFu;
 const BISECTOR_REQUEST_SPLIT: u32 = 1u;
 // Split in the current round (set for both halves of a diamond).
 const BISECTOR_SPLIT: u32 = 2u;
+// The classification asks for a merge (bisector_merge.wgsl).
+const BISECTOR_REQUEST_MERGE: u32 = 4u;
+// Merged in the current round (set on every member of the merge group).
+const BISECTOR_MERGE: u32 = 8u;
+// Merged member whose parent is restored in its sibling's slot (the c1 children).
+const BISECTOR_MERGE_TO_SIBLING: u32 = 16u;
 
 struct Bisector {
     heap_id: vec2<u32>,
