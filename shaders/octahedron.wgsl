@@ -8,9 +8,13 @@ const OCT_DEBUG_DEPTH: u32 = 5u;
 const OCT_DEBUG_CHECKER: u32 = 6u;
 const OCT_DEBUG_DENSITY: u32 = 7u;
 
+// OctUniformBuffer::tessellation (`Tessellation::shader_value` on the Rust side).
+const TESSELLATION_LEB_2020: u32 = 0u;
+const TESSELLATION_BISECTOR_2024: u32 = 1u;
+
 struct OctUniformBuffer {
     debug_mode: u32,
-    _pad0: u32,
+    tessellation: u32,
     _pad1: u32,
     _pad2: u32,
 };

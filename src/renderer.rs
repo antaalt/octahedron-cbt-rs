@@ -83,7 +83,9 @@ pub struct CameraUniformBuffer {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct OctUniformBuffer {
     debug_mode: u32,
-    _pad: [u32; 3],
+    /// [`Tessellation::shader_value`]: TESSELLATION_LEB_2020 or TESSELLATION_BISECTOR_2024.
+    tessellation: u32,
+    _pad: [u32; 2],
 }
 
 #[repr(C)]
@@ -124,6 +126,16 @@ pub enum Tessellation {
     Leb2020,
     /// CBT 2024: bisectors in a CBT-managed pool, on the octahedron base mesh.
     Bisector2024,
+}
+
+impl Tessellation {
+    /// Value of `OctUniformBuffer::tessellation` in the shaders (octahedron.wgsl constants).
+    pub fn shader_value(self) -> u32 {
+        match self {
+            Tessellation::Leb2020 => 0,      // TESSELLATION_LEB_2020
+            Tessellation::Bisector2024 => 1, // TESSELLATION_BISECTOR_2024
+        }
+    }
 }
 
 pub struct Settings {
@@ -616,7 +628,11 @@ impl Renderer {
             view_inverse: view.inverse(),
             projection_inverse: projection.inverse(),
         };
-        let oct = OctUniformBuffer { debug_mode: settings.oct_debug_mode, _pad: [0; 3] };
+        let oct = OctUniformBuffer {
+            debug_mode: settings.oct_debug_mode,
+            tessellation: settings.tessellation.shader_value(),
+            _pad: [0; 2],
+        };
         let shading = ShadingUniformBuffer {
             debug_flag: settings.debug_flag,
             debug_mode: settings.shading_debug_mode,
