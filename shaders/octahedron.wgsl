@@ -1,4 +1,5 @@
-// Requires: common.wgsl, leb.wgsl
+// Shared by CBT 2020 and CBT 2024.
+// Requires: common.wgsl
 
 const OCT_DEBUG_FACE_ID: u32 = 1u;
 const OCT_DEBUG_BARYCENTRIC: u32 = 2u;
@@ -137,14 +138,6 @@ fn is_triangle_in_frustum(p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>) -> bool {
     return (abs(p0.x) < edge || abs(p0.y) < edge)
         || (abs(p1.x) < edge || abs(p1.y) < edge)
         || (abs(p2.x) < edge || abs(p2.y) < edge);
-}
-
-fn compute_cbt_triangle_area_on_screen(heap_index: u32, mvp: mat4x4<f32>) -> f32 {
-    let t = decode_leb_triangle(heap_index);
-    let p0 = vec2<f32>(t[0][0], t[1][0]);
-    let p1 = vec2<f32>(t[0][1], t[1][1]);
-    let p2 = vec2<f32>(t[0][2], t[1][2]);
-    return triangle_area_on_screen(p0, p1, p2, mvp);
 }
 
 // Screen area (in NDC units) of a triangle given in octahedral map UV space, 0 if back

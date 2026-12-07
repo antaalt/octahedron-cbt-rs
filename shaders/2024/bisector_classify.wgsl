@@ -1,7 +1,6 @@
 // CBT 2024 classification: requests the split of the bisectors that cover too many pixels and
 // the merge of those that cover too few.
-// Requires: common.wgsl, leb.wgsl, octahedron.wgsl, cbt.wgsl, cbt_leb.wgsl (CbtUniformBuffer),
-// bisector.wgsl. Requires BISECTOR_MIN_DEPTH (injected).
+// Requires: common.wgsl, octahedron.wgsl, cbt.wgsl, bisector.wgsl. Requires BISECTOR_MIN_DEPTH (injected).
 //
 // One thread per active slot (indirect dispatch from `Cbt::active_dispatch_args`), run before
 // each split round: requests accumulate over the rounds of a frame (see bisector_split.wgsl).

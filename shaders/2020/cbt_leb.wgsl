@@ -1,15 +1,6 @@
 // CBT 2020 tessellation helpers ("Concurrent Binary Trees (with application to longest edge
 // bisection)"): the CBT *is* the triangulation, a triangle is a heap index of the tree.
-// To be removed by step 2 of the CBT 2024 port (see docs/cbt-2024-port.md).
 // Requires: cbt.wgsl
-
-struct CbtUniformBuffer {
-    view_projection: mat4x4<f32>,
-    width: u32,
-    height: u32,
-    pixel_per_triangle: f32,
-    max_depth: u32,
-};
 
 const DISPATCHER_THREAD_COUNT: u32 = 32u;
 

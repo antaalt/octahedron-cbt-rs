@@ -1,6 +1,6 @@
 // CBT 2020 front end of octahedron_render.wgsl: one triangle per set bit of the CBT, decoded
 // from its heap index (square longest edge bisection).
-// Requires: octahedron_render.wgsl, cbt.wgsl, cbt_leb.wgsl
+// Requires: octahedron_render.wgsl, cbt.wgsl, cbt_leb.wgsl, leb.wgsl
 
 @group(0) @binding(3) var<storage, read> u_heap: array<u32>;
 

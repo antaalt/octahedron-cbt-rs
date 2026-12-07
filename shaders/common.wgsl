@@ -3,6 +3,15 @@
 
 const M_PI: f32 = 3.14159265;
 
+// Tessellation parameters, shared by the 2020 split / merge and the 2024 classification.
+struct CbtUniformBuffer {
+    view_projection: mat4x4<f32>,
+    width: u32,
+    height: u32,
+    pixel_per_triangle: f32,
+    max_depth: u32,
+};
+
 struct CameraUniformBuffer {
     view: mat4x4<f32>,
     projection: mat4x4<f32>,

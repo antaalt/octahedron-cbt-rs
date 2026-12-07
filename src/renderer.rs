@@ -55,16 +55,19 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 // Shader sources
 // ---------------------------------------------------------------------------------------------
 
+// Shared by both tessellations (shaders/), CBT library constants are in cbt.rs / bisector.rs.
 const SHADER_COMMON: &str = include_str!("../shaders/common.wgsl");
-const SHADER_CBT_LEB: &str = include_str!("../shaders/cbt_leb.wgsl");
-const SHADER_LEB: &str = include_str!("../shaders/leb.wgsl");
 const SHADER_OCTAHEDRON: &str = include_str!("../shaders/octahedron.wgsl");
-const SHADER_CBT_DISPATCHER: &str = include_str!("../shaders/cbt_dispatcher.wgsl");
-const SHADER_CBT_SPLIT: &str = include_str!("../shaders/cbt_split.wgsl");
 const SHADER_OCTAHEDRON_RENDER: &str = include_str!("../shaders/octahedron_render.wgsl");
-const SHADER_OCTAHEDRON_RENDER_LEB: &str = include_str!("../shaders/octahedron_render_leb.wgsl");
-const SHADER_BISECTOR_CLASSIFY: &str = include_str!("../shaders/bisector_classify.wgsl");
-const SHADER_OCTAHEDRON_RENDER_BISECTOR: &str = include_str!("../shaders/octahedron_render_bisector.wgsl");
+// CBT 2020 (shaders/2020/).
+const SHADER_CBT_LEB: &str = include_str!("../shaders/2020/cbt_leb.wgsl");
+const SHADER_LEB: &str = include_str!("../shaders/2020/leb.wgsl");
+const SHADER_CBT_DISPATCHER: &str = include_str!("../shaders/2020/cbt_dispatcher.wgsl");
+const SHADER_CBT_SPLIT: &str = include_str!("../shaders/2020/cbt_split.wgsl");
+const SHADER_OCTAHEDRON_RENDER_LEB: &str = include_str!("../shaders/2020/octahedron_render_leb.wgsl");
+// CBT 2024 (shaders/2024/).
+const SHADER_BISECTOR_CLASSIFY: &str = include_str!("../shaders/2024/bisector_classify.wgsl");
+const SHADER_OCTAHEDRON_RENDER_BISECTOR: &str = include_str!("../shaders/2024/octahedron_render_bisector.wgsl");
 
 // ---------------------------------------------------------------------------------------------
 // Uniform buffers (layouts must match the WGSL structs)
@@ -319,11 +322,11 @@ impl Renderer {
         log::info!("Bisector pool: {} MiB", bisector_pool.memory_size() >> 20);
 
         let mesh_defines = format!("const MAX_MESH_WORKGROUPS: u32 = {max_mesh_workgroups}u;");
-        let render_parts = [SHADER_COMMON, SHADER_LEB, SHADER_OCTAHEDRON, SHADER_OCTAHEDRON_RENDER];
+        let render_parts = [SHADER_COMMON, SHADER_OCTAHEDRON, SHADER_OCTAHEDRON_RENDER];
         let oct_module = create_mesh_shader(
             &device,
             "octahedron",
-            &[&render_parts[..], &[SHADER_CBT, SHADER_CBT_LEB, SHADER_OCTAHEDRON_RENDER_LEB]].concat(),
+            &[&render_parts[..], &[SHADER_CBT, SHADER_CBT_LEB, SHADER_LEB, SHADER_OCTAHEDRON_RENDER_LEB]].concat(),
             &format!("{mesh_defines}\n{leb_defines}"),
         );
         let bisector_module = create_mesh_shader(
@@ -335,7 +338,7 @@ impl Renderer {
         let classify_module = create_shader(
             &device,
             "bisector-classify",
-            &[SHADER_COMMON, SHADER_LEB, SHADER_OCTAHEDRON, SHADER_CBT, SHADER_CBT_LEB, SHADER_BISECTOR, SHADER_BISECTOR_CLASSIFY],
+            &[SHADER_COMMON, SHADER_OCTAHEDRON, SHADER_CBT, SHADER_BISECTOR, SHADER_BISECTOR_CLASSIFY],
             &format!("{}\nconst BISECTOR_MIN_DEPTH: u32 = {CBT_MINIMUM_DEPTH}u;", bisector_pool.defines()),
         );
         let dispatcher_module = create_shader(

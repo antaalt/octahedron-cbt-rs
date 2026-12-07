@@ -1,5 +1,6 @@
-// Requires: common.wgsl, leb.wgsl, octahedron.wgsl, then a front end:
-// octahedron_render_leb.wgsl or octahedron_render_bisector.wgsl
+// Shared by CBT 2020 and CBT 2024.
+// Requires: common.wgsl, octahedron.wgsl, then a front end:
+// 2020/octahedron_render_leb.wgsl or 2024/octahedron_render_bisector.wgsl
 // Requires the EXPERIMENTAL_MESH_SHADER and SHADER_BARYCENTRICS features
 // (`enable wgpu_mesh_shader;` is prepended by the Rust side, directives must come first).
 

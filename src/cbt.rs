@@ -18,9 +18,9 @@
 use crate::gpu;
 
 pub const SHADER_CBT: &str = include_str!("../shaders/cbt.wgsl");
-pub const SHADER_CBT_ALLOCATOR: &str = include_str!("../shaders/cbt_allocator.wgsl");
+pub const SHADER_CBT_ALLOCATOR: &str = include_str!("../shaders/2024/cbt_allocator.wgsl");
 const SHADER_CBT_REDUCTION: &str = include_str!("../shaders/cbt_reduction.wgsl");
-const SHADER_CBT_UPDATE: &str = include_str!("../shaders/cbt_update.wgsl");
+const SHADER_CBT_UPDATE: &str = include_str!("../shaders/2024/cbt_update.wgsl");
 
 /// Workgroup size client kernels must use with [`Cbt::active_dispatch_args`]
 /// (`CBT_ACTIVE_GROUP_SIZE` in cbt.wgsl).

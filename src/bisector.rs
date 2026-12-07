@@ -1,5 +1,5 @@
 //! Bisector pool (CBT 2024): the triangles of a longest edge bisection of a base mesh, one per
-//! slot of a [`Cbt`] memory pool. See shaders/bisector.wgsl for the heap ID, triangle and
+//! slot of a [`Cbt`] memory pool. See shaders/2024/bisector.wgsl for the heap ID, triangle and
 //! neighbor conventions, and docs/cbt-2024-port.md.
 
 use bytemuck::{Pod, Zeroable};
@@ -7,9 +7,9 @@ use bytemuck::{Pod, Zeroable};
 use crate::cbt::{Cbt, SHADER_CBT, SHADER_CBT_ALLOCATOR};
 use crate::gpu;
 
-pub const SHADER_BISECTOR: &str = include_str!("../shaders/bisector.wgsl");
-const SHADER_BISECTOR_SPLIT: &str = include_str!("../shaders/bisector_split.wgsl");
-const SHADER_BISECTOR_MERGE: &str = include_str!("../shaders/bisector_merge.wgsl");
+pub const SHADER_BISECTOR: &str = include_str!("../shaders/2024/bisector.wgsl");
+const SHADER_BISECTOR_SPLIT: &str = include_str!("../shaders/2024/bisector_split.wgsl");
+const SHADER_BISECTOR_MERGE: &str = include_str!("../shaders/2024/bisector_merge.wgsl");
 
 /// Command bits of [`BisectorPool::commands`] (bisector.wgsl).
 pub const BISECTOR_REQUEST_SPLIT: u32 = 1;

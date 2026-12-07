@@ -8,6 +8,14 @@
 
 fn heap_read(index: u32) -> u32 { return atomicLoad(&u_heap[index]); }
 
+fn compute_cbt_triangle_area_on_screen(heap_index: u32, mvp: mat4x4<f32>) -> f32 {
+    let t = decode_leb_triangle(heap_index);
+    let p0 = vec2<f32>(t[0][0], t[1][0]);
+    let p1 = vec2<f32>(t[0][1], t[1][1]);
+    let p2 = vec2<f32>(t[0][2], t[1][2]);
+    return triangle_area_on_screen(p0, p1, p2, mvp);
+}
+
 // Index of the leaf bit (deepest heap level) of the first leaf under `heap_id`.
 fn bitfield_heap_id(heap_id: u32) -> u32 {
     let depth = firstLeadingBit(heap_id);
