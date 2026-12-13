@@ -117,7 +117,7 @@ fn emit_triangle(tri_id: u32, uv: array<vec2<f32>, 3>, leaf_index: u32, heap_id:
 
         var world_pos = spherify(compute_octahedron_pos_from_cbt_uv(cbt_uv));
         let surface_world_normal = normalize(world_pos);
-        let disp = get_oct_terrain_height_high(cbt_uv) / PLANET_RADIUS; // rescaled later.
+        let disp = get_terrain_height_high(world_pos) / PLANET_RADIUS; // rescaled later.
         world_pos += surface_world_normal * disp;
 
         let world_pos4 = S_MODEL * vec4<f32>(world_pos, 1.0);
@@ -145,9 +145,10 @@ fn checker(uv: vec2<f32>, color0: vec3<f32>, color1: vec3<f32>) -> vec3<f32> {
 // Need to optimize this. Too heavy
 fn calc_shadow(cbt_uv: vec2<f32>) -> f32 {
     // Frag relative world pos.
-    let disp = get_oct_terrain_height_low(cbt_uv);
-    var world_pos = spherify(compute_octahedron_pos_from_cbt_uv(cbt_uv)) * PLANET_RADIUS;
-    world_pos += normalize(world_pos) * disp;
+    var world_pos_normalized = spherify(compute_octahedron_pos_from_cbt_uv(cbt_uv));
+    let disp = get_terrain_height_low(world_pos_normalized);
+    var world_pos = world_pos_normalized * PLANET_RADIUS;
+    world_pos += world_pos_normalized * disp;
     let world_dir = get_sun_dir();
     let planet_center = vec3<f32>(0.0, 0.0, 0.0);
     let min_step_size = 10.0; // meters
@@ -158,7 +159,7 @@ fn calc_shadow(cbt_uv: vec2<f32>) -> f32 {
         let p = world_pos + world_dir * t;
         let uv = compute_cbt_pos_from_octahedron_pos(unspherify(p)) * 0.5 + 0.5;
         let terrain_dist = distance(p, planet_center) - PLANET_RADIUS; // only keep displacement
-        let height = terrain_dist - get_oct_terrain_height_low(uv);
+        let height = terrain_dist - get_terrain_height_low(world_pos_normalized);
         t += max(min_step_size, height);
         res = min(res, 16.0 * height / t);
         if (t > PLANET_RADIUS * 2.0) {
@@ -175,7 +176,16 @@ fn compute_face_id(position: vec3<f32>) -> u32 {
     let npos = normalize(position);
     return u32(round(sign(npos.x) * 0.5 + 0.5) * 4.0 + round(sign(npos.y) * 0.5 + 0.5) * 2.0 + round(sign(npos.z) * 0.5 + 0.5));
 }
-
+// Orthonormal basis around a unit vector n, with no singularity (Duff et al. 2017).
+// Columns are tangent, bitangent, normal.
+fn orthonormal_basis(n: vec3<f32>) -> mat3x3<f32> {
+    let s = select(-1.0, 1.0, n.z >= 0.0);
+    let a = -1.0 / (s + n.z);
+    let b = n.x * n.y * a;
+    let t = vec3<f32>(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
+    let bt = vec3<f32>(b, s + n.y * n.y * a, -n.y);
+    return mat3x3<f32>(t, bt, n);
+}
 @fragment
 fn fs_main(a_vertex: OctVertex, @builtin(barycentric) barycentric: vec3<f32>) -> @location(0) vec4<f32> {
     // Derivatives first, while control flow is trivially uniform.
@@ -183,19 +193,24 @@ fn fs_main(a_vertex: OctVertex, @builtin(barycentric) barycentric: vec3<f32>) ->
 
     // Normal mapping
     let phi = atan2(a_vertex.world_space_normal.y, a_vertex.world_space_normal.x);
+    let n = normalize(a_vertex.world_space_normal);
+    //let tbn = orthonormal_basis(n);
     let surface_world_tangent = normalize(vec3<f32>(-sin(phi), cos(phi), 0.0));
     let surface_world_binormal = normalize(cross(a_vertex.world_space_normal, surface_world_tangent));
-    let eps = vec2<f32>(1.0 / (M_PI * PLANET_RADIUS), 0.0); // uv range = planet radius.
-    let height_l = get_oct_terrain_height_medium(a_vertex.oct_uv - eps.xy);
-    let height_r = get_oct_terrain_height_medium(a_vertex.oct_uv + eps.xy);
-    let height_b = get_oct_terrain_height_medium(a_vertex.oct_uv - eps.yx);
-    let height_t = get_oct_terrain_height_medium(a_vertex.oct_uv + eps.yx);
-    let tangent_space_normal = normalize(vec3<f32>(height_r - height_l, height_b - height_t, 2.0));
-    let tbn = mat3x3<f32>(surface_world_tangent, surface_world_binormal, a_vertex.world_space_normal);
+    let tbn = mat3x3<f32>(surface_world_tangent, surface_world_binormal, normalize(a_vertex.world_space_normal));
+    
+    // Step along the surface, in meters, as an angle on the unit sphere.
+    let step = 1.0;//max(1.0, length(fwidth(a_vertex.world_space_position)));
+    let eps = step / PLANET_RADIUS;
+    let height_l = get_terrain_height_medium(normalize(n - tbn[0] * eps));
+    let height_r = get_terrain_height_medium(normalize(n + tbn[0] * eps));
+    let height_b = get_terrain_height_medium(normalize(n - tbn[1] * eps));
+    let height_t = get_terrain_height_medium(normalize(n + tbn[1] * eps));
+    let tangent_space_normal = normalize(vec3<f32>(height_l - height_r, height_b - height_t, 2.0));
     let world_space_normal = tbn * tangent_space_normal;
 
     // Shade color
-    let cos_theta = saturate(dot(world_space_normal, a_vertex.world_space_normal));
+    let cos_theta = saturate(dot(world_space_normal, n));
     let height = (height_l + height_r + height_b + height_t) / (4.0 * PLANET_DISPLACEMENT_RANGE);
     let snow_ratio = smoothstep(0.4, 0.6, height) * pow(cos_theta + 0.05, 5.0);
     // Rock

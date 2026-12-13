@@ -75,20 +75,20 @@ fn unspherify(sphere_position: vec3<f32>) -> vec3<f32> {
 
 // Elevated: https://www.shadertoy.com/view/MdX3Rr
 // value noise, and its analytical derivatives
-fn noise_hash(p: vec2<f32>) -> f32 {
+fn hash2(p: vec2<f32>) -> f32 {
     return fract(1e4 * sin(17.0 * p.x + p.y * 0.1) * (0.1 + abs(sin(p.y * 13.0 + p.x))));
 }
 
-fn noised(x: vec2<f32>) -> vec3<f32> {
+fn noised2(x: vec2<f32>) -> vec3<f32> {
     let f = fract(x);
     let u = f * f * (3.0 - 2.0 * f);
     let du = 6.0 * f * (1.0 - f);
 
     let p = floor(x);
-    let a = noise_hash((p + vec2<f32>(0.5, 0.5)) / 256.0);
-    let b = noise_hash((p + vec2<f32>(1.5, 0.5)) / 256.0);
-    let c = noise_hash((p + vec2<f32>(0.5, 1.5)) / 256.0);
-    let d = noise_hash((p + vec2<f32>(1.5, 1.5)) / 256.0);
+    let a = hash2((p + vec2<f32>(0.5, 0.5)) / 256.0);
+    let b = hash2((p + vec2<f32>(1.5, 0.5)) / 256.0);
+    let c = hash2((p + vec2<f32>(0.5, 1.5)) / 256.0);
+    let d = hash2((p + vec2<f32>(1.5, 1.5)) / 256.0);
 
     return vec3<f32>(
         a + (b - a) * u.x + (c - a) * u.y + (a - b - c + d) * u.x * u.y,
@@ -96,8 +96,64 @@ fn noised(x: vec2<f32>) -> vec3<f32> {
     );
 }
 
-const M2: mat2x2<f32> = mat2x2<f32>(vec2<f32>(0.8, -0.6), vec2<f32>(0.6, 0.8));
+// Integer hash: stays exact at high frequencies, unlike the sin() hash.
+fn hash3(p: vec3<i32>) -> f32 {
+    var v = vec3<u32>(p) * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v ^= v >> vec3<u32>(16u);
+    v.x += v.y * v.z;
+    return f32(v.x) * (1.0 / 4294967296.0);
+}
 
+// 3D value noise: x = value, yzw = gradient.
+fn noised3(x: vec3<f32>) -> vec4<f32> {
+    let i = vec3<i32>(floor(x));
+    let f = fract(x);
+    let u = f * f * (3.0 - 2.0 * f);
+    let du = 6.0 * f * (1.0 - f);
+
+    let a = hash3(i + vec3(0, 0, 0)); let b = hash3(i + vec3(1, 0, 0));
+    let c = hash3(i + vec3(0, 1, 0)); let d = hash3(i + vec3(1, 1, 0));
+    let e = hash3(i + vec3(0, 0, 1)); let g = hash3(i + vec3(1, 0, 1));
+    let h = hash3(i + vec3(0, 1, 1)); let k = hash3(i + vec3(1, 1, 1));
+
+    let k1 = b - a; let k2 = c - a; let k3 = e - a;
+    let k4 = a - b - c + d; let k5 = a - c - e + h; let k6 = a - b - e + g;
+    let k7 = -a + b + c - d + e - g - h + k;
+
+    return vec4<f32>(
+        a + k1 * u.x + k2 * u.y + k3 * u.z + k4 * u.x * u.y + k5 * u.y * u.z + k6 * u.z * u.x + k7 * u.x * u.y * u.z,
+        du * vec3<f32>(
+            k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z,
+            k2 + k5 * u.z + k4 * u.x + k7 * u.z * u.x,
+            k3 + k6 * u.x + k5 * u.y + k7 * u.x * u.y),
+    );
+}
+
+const M3: mat3x3<f32> = mat3x3<f32>( // rotation between octaves
+    vec3<f32>(0.00, 0.80, 0.60),
+    vec3<f32>(-0.80, 0.36, -0.48),
+    vec3<f32>(-0.60, -0.48, 0.64),
+);
+fn get_terrain_height(dir: vec3<f32>, resolution: u32) -> f32 {
+    var p = dir * 10.0;
+    var a = 0.0;
+    var b = 1.0;
+    var d = vec3<f32>(0.0);
+    for (var i = 0u; i < resolution; i++) {
+        let n = noised3(p);
+        d += n.yzw;
+        a += b * n.x / (1.0 + dot(d, d));
+        b *= 0.5;
+        p = M3 * p * 2.0;
+    }
+    return a * PLANET_DISPLACEMENT_RANGE;
+}
+fn get_terrain_height_high(dir: vec3<f32>) -> f32 { return get_terrain_height(dir, 12u); }
+fn get_terrain_height_medium(dir: vec3<f32>) -> f32 { return get_terrain_height(dir, 10u); }
+fn get_terrain_height_low(dir: vec3<f32>) -> f32 { return get_terrain_height(dir, 7u); }
+
+const M2: mat2x2<f32> = mat2x2<f32>(vec2<f32>(0.8, -0.6), vec2<f32>(0.6, 0.8));
 fn get_oct_terrain_height(uv_in: vec2<f32>, resolution: u32) -> f32 {
     // BEGIN dirty hack to wrap UV around octahedron and limit bad wrapping on edges.
     let uv = abs(uv_in * 2.0 - 1.0);
@@ -108,7 +164,7 @@ fn get_oct_terrain_height(uv_in: vec2<f32>, resolution: u32) -> f32 {
     var d = vec2<f32>(0.0);
     // The number or iterations induce the details.
     for (var i = 0u; i < resolution; i++) {
-        let n = noised(p);
+        let n = noised2(p);
         d += n.yz;
         a += b * n.x / (1.0 + dot(d, d));
         b *= 0.5;
@@ -123,7 +179,7 @@ fn get_oct_terrain_height_low(uv: vec2<f32>) -> f32 { return get_oct_terrain_hei
 // Unit-sphere position (displacement rescaled by planet radius later through S_MODEL).
 fn get_world_pos(cbt_uv: vec2<f32>) -> vec3<f32> {
     let world_pos = spherify(compute_octahedron_pos_from_cbt_uv(cbt_uv));
-    let disp = get_oct_terrain_height_high(cbt_uv) / PLANET_RADIUS;
+    let disp = get_terrain_height_high(world_pos) / PLANET_RADIUS;
     return world_pos + normalize(world_pos) * disp;
 }
 
