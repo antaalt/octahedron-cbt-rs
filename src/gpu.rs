@@ -2,47 +2,109 @@
 
 use std::borrow::Cow;
 
-/// Concatenates WGSL parts into one module source.
-/// `directives` (`enable ...;`) must come first in a module, then `defines` (injected constants,
-/// the equivalent of the C++ shader macros), then the parts in order.
-pub fn shader_source(parts: &[&str], defines: &str, directives: &str) -> String {
-    let mut source = format!("{directives}\n{defines}\n");
-    for part in parts {
-        source.push_str(part);
-        source.push('\n');
-    }
-    source
+use crate::shader::{ShaderID, ShaderLibrary};
+
+/// The source of a module made of several WGSL files, concatenated: `directives` (`enable ...;`)
+/// first, as WGSL requires, then `defines` (injected constants, the equivalent of the C++
+/// shader macros), then the files in order. Keeps the line each file starts at, to report
+/// compiler messages as `file:line`.
+pub struct ComposedSource {
+    text: String,
+    /// (first line, 1-based, path) of each part, in order.
+    parts: Vec<(u32, &'static str)>,
 }
 
-/// Compiles a WGSL module made of `parts`, see [`shader_source`].
-pub fn create_shader(device: &wgpu::Device, label: &str, parts: &[&str], defines: &str) -> wgpu::ShaderModule {
-    create_checked_shader(device, label, || {
+impl ComposedSource {
+    pub fn new(library: &ShaderLibrary, parts: &[ShaderID], defines: &str, directives: &str) -> Self {
+        let mut text = format!("{directives}\n{defines}\n");
+        let mut starts = Vec::with_capacity(parts.len());
+        for part in parts {
+            starts.push((text.matches('\n').count() as u32 + 1, part.path()));
+            text.push_str(&library.source(*part));
+            text.push('\n');
+        }
+        Self { text, parts: starts }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// `file:line` of a line of the composed text.
+    pub fn locate(&self, line: u32) -> String {
+        match self.parts.iter().rev().find(|(start, _)| *start <= line) {
+            Some((start, path)) => format!("{path}:{}", line - start + 1),
+            None => format!("<defines>:{line}"),
+        }
+    }
+}
+
+/// Creates a shader module with `create` (given the composed text) inside a validation error
+/// scope. On error, returns the compiler messages located as `file:line:column`.
+pub fn try_create_module(
+    device: &wgpu::Device,
+    label: &str,
+    source: &ComposedSource,
+    create: impl FnOnce(String) -> wgpu::ShaderModule,
+) -> Result<wgpu::ShaderModule, String> {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = create(source.text().to_owned());
+    let error = pollster::block_on(scope.pop());
+    let info = pollster::block_on(module.get_compilation_info());
+    let mut errors = Vec::new();
+    for message in &info.messages {
+        let location = match message.location {
+            Some(l) => format!("{}:{}", source.locate(l.line_number), l.line_position),
+            None => "?".to_owned(),
+        };
+        let text = format!("{location}: {}", message.message.trim());
+        match message.message_type {
+            wgpu::CompilationMessageType::Error => errors.push(text),
+            _ => log::warn!("shader '{label}' {text}"),
+        }
+    }
+    match error {
+        None => Ok(module),
+        Some(error) if errors.is_empty() => Err(format!("shader '{label}': {error}")),
+        Some(_) => Err(format!("shader '{label}':\n{}", errors.join("\n"))),
+    }
+}
+
+/// Compiles a WGSL module made of `parts` read from `library`, see [`ComposedSource`].
+pub fn try_create_shader(
+    device: &wgpu::Device,
+    library: &ShaderLibrary,
+    label: &str,
+    parts: &[ShaderID],
+    defines: &str,
+) -> Result<wgpu::ShaderModule, String> {
+    let source = ComposedSource::new(library, parts, defines, "");
+    try_create_module(device, label, &source, |text| {
         device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(shader_source(parts, defines, ""))),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(text)),
         })
     })
 }
 
-/// Creates a shader module and panics with the full compiler messages (line numbers refer to
-/// the concatenated source) instead of wgpu's generic "parsing error".
-pub fn create_checked_shader(
-    device: &wgpu::Device,
-    label: &str,
-    create: impl FnOnce() -> wgpu::ShaderModule,
-) -> wgpu::ShaderModule {
+/// [`try_create_shader`] from the embedded sources, panicking on errors (tests).
+#[cfg(test)]
+pub fn create_shader(device: &wgpu::Device, label: &str, parts: &[ShaderID], defines: &str) -> wgpu::ShaderModule {
+    try_create_shader(device, &ShaderLibrary::embedded(), label, parts, defines).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Runs `build` (pipeline creation) inside a validation error scope: errors that `build` doesn't
+/// report itself (a pipeline that doesn't match its layout...) become an `Err` instead of
+/// wgpu's uncaptured error handler, which panics.
+pub fn try_build<T>(device: &wgpu::Device, build: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let module = create();
+    let result = build();
     let error = pollster::block_on(scope.pop());
-    let info = pollster::block_on(module.get_compilation_info());
-    for message in &info.messages {
-        let line = message.location.map(|l| l.line_number).unwrap_or(0);
-        log::error!("shader '{label}' line {line}: {}", message.message);
+    match (result, error) {
+        (Ok(value), None) => Ok(value),
+        (Err(message), _) => Err(message),
+        (Ok(_), Some(error)) => Err(error.to_string()),
     }
-    if let Some(error) = error {
-        panic!("failed to compile shader '{label}': {error}");
-    }
-    module
 }
 
 /// Compute pipeline with an explicit layout made of a single bind group.

@@ -102,7 +102,9 @@ fn decode_halves_and_keeps_winding() {
     }
 }
 
-const SHADER_TEST_DECODE: &str = r#"
+const SHADER_TEST_DECODE: ShaderID = ShaderID::new(
+    "test/decode.wgsl",
+    r#"
 @group(0) @binding(0) var<storage, read> u_heap_ids: array<vec2<u32>>;
 @group(0) @binding(1) var<storage, read> u_base_mesh: array<UvTriangle>;
 @group(0) @binding(2) var<storage, read_write> u_out: array<UvTriangle>;
@@ -119,7 +121,8 @@ fn decode(@builtin(global_invocation_id) global_id: vec3<u32>) {
     u_base_index[i] = base;
     u_out[i] = bisector_decode_triangle(heap_id, u_base_mesh[base]);
 }
-"#;
+"#,
+);
 
 #[test]
 fn gpu_decode_matches_cpu() {
@@ -164,9 +167,7 @@ fn gpu_decode_matches_cpu() {
         ],
     );
     let defines = format!("const BISECTOR_BASE_DEPTH: u32 = {d0}u;");
-    let module = gpu::create_checked_shader(device, "test-decode", || {
-        gpu::create_shader(device, "test-decode", &[SHADER_BISECTOR, SHADER_TEST_DECODE], &defines)
-    });
+    let module = gpu::create_shader(device, "test-decode", &[SHADER_BISECTOR, SHADER_TEST_DECODE], &defines);
     let pipeline = gpu::compute_pipeline(device, "TestDecode", &layout, &module, "decode");
     let bind_group = gpu::bind_group(
         device,

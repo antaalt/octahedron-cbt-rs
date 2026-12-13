@@ -16,11 +16,13 @@
 //! get the depth from [`Cbt::defines`].
 
 use crate::gpu;
+use crate::shader;
+use crate::shader::{ShaderID, ShaderLibrary};
 
-pub const SHADER_CBT: &str = include_str!("../shaders/cbt.wgsl");
-pub const SHADER_CBT_ALLOCATOR: &str = include_str!("../shaders/2024/cbt_allocator.wgsl");
-const SHADER_CBT_REDUCTION: &str = include_str!("../shaders/cbt_reduction.wgsl");
-const SHADER_CBT_UPDATE: &str = include_str!("../shaders/2024/cbt_update.wgsl");
+pub const SHADER_CBT: ShaderID = shader!("cbt.wgsl");
+pub const SHADER_CBT_ALLOCATOR: ShaderID = shader!("2024/cbt_allocator.wgsl");
+const SHADER_CBT_REDUCTION: ShaderID = shader!("cbt_reduction.wgsl");
+const SHADER_CBT_UPDATE: ShaderID = shader!("2024/cbt_update.wgsl");
 
 /// Workgroup size client kernels must use with [`Cbt::active_dispatch_args`]
 /// (`CBT_ACTIVE_GROUP_SIZE` in cbt.wgsl).
@@ -42,17 +44,29 @@ pub struct Cbt {
     allocator: wgpu::Buffer,
     active_dispatch: wgpu::Buffer,
 
-    reduction_pipeline: wgpu::ComputePipeline,
+    reduction_layout: wgpu::BindGroupLayout,
     reduction_bind_group: wgpu::BindGroup,
     reduction_stride: u32,
-    cache_pipeline: wgpu::ComputePipeline,
-    reset_pipeline: wgpu::ComputePipeline,
+    update_layout: wgpu::BindGroupLayout,
     update_bind_group: wgpu::BindGroup,
+    pipelines: CbtPipelines,
+}
+
+/// The pipelines of a [`Cbt`], rebuilt by a shader reload ([`Cbt::create_pipelines`]).
+pub struct CbtPipelines {
+    reduction: wgpu::ComputePipeline,
+    cache: wgpu::ComputePipeline,
+    reset: wgpu::ComputePipeline,
 }
 
 impl Cbt {
     /// Creates an empty CBT (all slots free) with `2^depth` slots.
     pub fn new(device: &wgpu::Device, label: &str, depth: u32) -> Self {
+        Self::with_shaders(device, &ShaderLibrary::embedded(), label, depth)
+    }
+
+    /// [`Cbt::new`] with the shader sources of `shaders`.
+    pub fn with_shaders(device: &wgpu::Device, shaders: &ShaderLibrary, label: &str, depth: u32) -> Self {
         assert!((1..=30).contains(&depth), "CBT depth must be in [1, 30], got {depth}");
         let heap_size = Self::heap_size_for_depth(depth);
         let limits = device.limits();
@@ -77,7 +91,6 @@ impl Cbt {
         let allocator = buffer("allocator", ALLOCATOR_SIZE, U::STORAGE | U::COPY_SRC);
         let active_dispatch = buffer("active_dispatch", 12, U::STORAGE | U::INDIRECT | U::COPY_SRC);
 
-        let defines = format!("const CBT_DEPTH: u32 = {depth}u;");
         use wgpu::ShaderStages as S;
 
         // ------------------------------------------------------------------ Reduction
@@ -102,10 +115,6 @@ impl Cbt {
             "CbtReductionLayout",
             &[(S::COMPUTE, gpu::storage_binding(false)), (S::COMPUTE, gpu::uniform_binding(true))],
         );
-        let reduction_module =
-            gpu::create_shader(device, "cbt-reduction", &[SHADER_CBT, SHADER_CBT_REDUCTION], &defines);
-        let reduction_pipeline =
-            gpu::compute_pipeline(device, "CbtReduction", &reduction_layout, &reduction_module, "cbt_heap_reduction");
         let reduction_bind_group = gpu::bind_group(
             device,
             "CbtReductionSet",
@@ -131,11 +140,6 @@ impl Cbt {
                 (S::COMPUTE, gpu::storage_binding(false)), // active dispatch
             ],
         );
-        let update_module = gpu::create_shader(device, "cbt-update", &[SHADER_CBT, SHADER_CBT_UPDATE], &defines);
-        let cache_pipeline =
-            gpu::compute_pipeline(device, "CbtCacheSlots", &update_layout, &update_module, "cbt_cache_slots");
-        let reset_pipeline =
-            gpu::compute_pipeline(device, "CbtResetAllocator", &update_layout, &update_module, "cbt_reset_allocator");
         let update_bind_group = gpu::bind_group(
             device,
             "CbtUpdateSet",
@@ -148,19 +152,55 @@ impl Cbt {
             ],
         );
 
+        let pipelines = Self::build_pipelines(device, shaders, depth, &reduction_layout, &update_layout)
+            .unwrap_or_else(|e| panic!("{e}"));
         Self {
             depth,
             heap,
             slots,
             allocator,
             active_dispatch,
-            reduction_pipeline,
+            reduction_layout,
             reduction_bind_group,
             reduction_stride,
-            cache_pipeline,
-            reset_pipeline,
+            update_layout,
             update_bind_group,
+            pipelines,
         }
+    }
+
+    fn build_pipelines(
+        device: &wgpu::Device,
+        shaders: &ShaderLibrary,
+        depth: u32,
+        reduction_layout: &wgpu::BindGroupLayout,
+        update_layout: &wgpu::BindGroupLayout,
+    ) -> Result<CbtPipelines, String> {
+        let defines = format!("const CBT_DEPTH: u32 = {depth}u;");
+        let reduction_module =
+            gpu::try_create_shader(device, shaders, "cbt-reduction", &[SHADER_CBT, SHADER_CBT_REDUCTION], &defines)?;
+        let update_module =
+            gpu::try_create_shader(device, shaders, "cbt-update", &[SHADER_CBT, SHADER_CBT_UPDATE], &defines)?;
+        Ok(CbtPipelines {
+            reduction: gpu::compute_pipeline(
+                device,
+                "CbtReduction",
+                reduction_layout,
+                &reduction_module,
+                "cbt_heap_reduction",
+            ),
+            cache: gpu::compute_pipeline(device, "CbtCacheSlots", update_layout, &update_module, "cbt_cache_slots"),
+            reset: gpu::compute_pipeline(device, "CbtResetAllocator", update_layout, &update_module, "cbt_reset_allocator"),
+        })
+    }
+
+    /// New pipelines from the current sources of `shaders`, for [`Cbt::set_pipelines`].
+    pub fn create_pipelines(&self, device: &wgpu::Device, shaders: &ShaderLibrary) -> Result<CbtPipelines, String> {
+        Self::build_pipelines(device, shaders, self.depth, &self.reduction_layout, &self.update_layout)
+    }
+
+    pub fn set_pipelines(&mut self, pipelines: CbtPipelines) {
+        self.pipelines = pipelines;
     }
 
     /// Size in bytes of the heap of a CBT of depth `depth`: 2^(depth+1) u32 (index 0 unused).
@@ -233,7 +273,7 @@ impl Cbt {
     /// between the dispatches of a pass.
     pub fn encode_reduction(&self, pass: &mut wgpu::ComputePass) {
         pass.push_debug_group("CBT::reduce");
-        pass.set_pipeline(&self.reduction_pipeline);
+        pass.set_pipeline(&self.pipelines.reduction);
         for i_pass in 0..self.depth.div_ceil(REDUCTION_GROUP_BIT) {
             let depth_to_reduce = self.depth - i_pass * REDUCTION_GROUP_BIT;
             pass.set_bind_group(0, &self.reduction_bind_group, &[i_pass * self.reduction_stride]);
@@ -247,10 +287,10 @@ impl Cbt {
     pub fn encode_update(&self, pass: &mut wgpu::ComputePass) {
         pass.push_debug_group("CBT::update");
         pass.set_bind_group(0, &self.update_bind_group, &[]);
-        pass.set_pipeline(&self.cache_pipeline);
+        pass.set_pipeline(&self.pipelines.cache);
         let (x, y) = fold_dispatch(self.capacity().div_ceil(UPDATE_GROUP_SIZE));
         pass.dispatch_workgroups(x, y, 1);
-        pass.set_pipeline(&self.reset_pipeline);
+        pass.set_pipeline(&self.pipelines.reset);
         pass.dispatch_workgroups(1, 1, 1);
         pass.pop_debug_group();
     }

@@ -14,3 +14,4 @@ log = "0.4"
 egui = { version = "0.38", features = ["default_fonts"] }
 egui-wgpu = "0.38"
 egui-winit = "0.38"
+notify-debouncer-mini = "0.8.0"

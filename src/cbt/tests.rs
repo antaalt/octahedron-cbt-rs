@@ -129,7 +129,9 @@ fn update_folds_large_dispatch() {
 }
 
 // Test kernels: allocate one slot per thread, release every other active slot.
-const SHADER_TEST_KERNELS: &str = r#"
+const SHADER_TEST_KERNELS: ShaderID = ShaderID::new(
+    "test/cbt_kernels.wgsl",
+    r#"
 @group(0) @binding(0) var<storage, read_write> u_heap: array<u32>;
 @group(0) @binding(1) var<storage, read_write> u_cbt_slots: array<u32>;
 @group(0) @binding(2) var<storage, read_write> u_cbt_allocator: CbtAllocator;
@@ -170,7 +172,8 @@ fn release_odd(
     }
     u_out[thread] = slot;
 }
-"#;
+"#,
+);
 
 struct TestKernels {
     layout: wgpu::BindGroupLayout,
@@ -185,9 +188,8 @@ impl TestKernels {
             "TestLayout",
             &[(wgpu::ShaderStages::COMPUTE, gpu::storage_binding(false)); 4],
         );
-        let module = gpu::create_checked_shader(device, "cbt-test", || {
-            gpu::create_shader(device, "cbt-test", &[SHADER_CBT, SHADER_CBT_ALLOCATOR, SHADER_TEST_KERNELS], &cbt.defines())
-        });
+        let module =
+            gpu::create_shader(device, "cbt-test", &[SHADER_CBT, SHADER_CBT_ALLOCATOR, SHADER_TEST_KERNELS], &cbt.defines());
         Self {
             allocate: gpu::compute_pipeline(device, "TestAllocate", &layout, &module, "allocate_one"),
             release: gpu::compute_pipeline(device, "TestRelease", &layout, &module, "release_odd"),

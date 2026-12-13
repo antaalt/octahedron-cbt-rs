@@ -12,6 +12,8 @@ use crate::renderer::{
 pub struct FrameStats {
     pub frame_time_ms: f64,
     pub triangle_count: u32,
+    /// Compiler messages of the last failed shader reload.
+    pub shader_error: Option<String>,
 }
 
 /// Output of one UI pass, ready to be painted.
@@ -136,6 +138,12 @@ fn settings_window(ctx: &egui::Context, settings: &mut Settings, stats: &FrameSt
             stats.frame_time_ms,
             1000.0 / stats.frame_time_ms
         ));
+
+        if let Some(error) = &stats.shader_error {
+            ui.separator();
+            ui.colored_label(egui::Color32::LIGHT_RED, "Shader reload failed (previous shaders kept):");
+            ui.label(egui::RichText::new(error).monospace().small());
+        }
 
         ui.separator();
         ui.label("Tessellation");

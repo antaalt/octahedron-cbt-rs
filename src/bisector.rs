@@ -4,12 +4,14 @@
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::cbt::{Cbt, SHADER_CBT, SHADER_CBT_ALLOCATOR};
+use crate::cbt::{Cbt, CbtPipelines, SHADER_CBT, SHADER_CBT_ALLOCATOR};
 use crate::gpu;
+use crate::shader;
+use crate::shader::{ShaderID, ShaderLibrary};
 
-pub const SHADER_BISECTOR: &str = include_str!("../shaders/2024/bisector.wgsl");
-const SHADER_BISECTOR_SPLIT: &str = include_str!("../shaders/2024/bisector_split.wgsl");
-const SHADER_BISECTOR_MERGE: &str = include_str!("../shaders/2024/bisector_merge.wgsl");
+pub const SHADER_BISECTOR: ShaderID = shader!("2024/bisector.wgsl");
+const SHADER_BISECTOR_SPLIT: ShaderID = shader!("2024/bisector_split.wgsl");
+const SHADER_BISECTOR_MERGE: ShaderID = shader!("2024/bisector_merge.wgsl");
 
 /// Command bits of [`BisectorPool::commands`] (bisector.wgsl).
 pub const BISECTOR_REQUEST_SPLIT: u32 = 1;
@@ -143,14 +145,27 @@ pub struct BisectorPool {
     children: wgpu::Buffer,
     base_depth: u32,
 
+    split_layout: wgpu::BindGroupLayout,
     split_bind_group: wgpu::BindGroup,
-    clear_commands_pipeline: wgpu::ComputePipeline,
-    propagate_pipeline: wgpu::ComputePipeline,
-    decide_pipeline: wgpu::ComputePipeline,
-    allocate_pipeline: wgpu::ComputePipeline,
-    link_pipeline: wgpu::ComputePipeline,
-    merge_decide_pipeline: wgpu::ComputePipeline,
-    merge_apply_pipeline: wgpu::ComputePipeline,
+    kernels: BisectorKernels,
+}
+
+/// The split / merge kernels (bisector_split.wgsl, bisector_merge.wgsl).
+struct BisectorKernels {
+    clear_commands: wgpu::ComputePipeline,
+    propagate: wgpu::ComputePipeline,
+    decide: wgpu::ComputePipeline,
+    allocate: wgpu::ComputePipeline,
+    link: wgpu::ComputePipeline,
+    merge_decide: wgpu::ComputePipeline,
+    merge_apply: wgpu::ComputePipeline,
+}
+
+/// The pipelines of a [`BisectorPool`] and its CBT, rebuilt by a shader reload
+/// ([`BisectorPool::create_pipelines`]).
+pub struct BisectorPipelines {
+    cbt: CbtPipelines,
+    kernels: BisectorKernels,
 }
 
 impl BisectorPool {
@@ -158,9 +173,21 @@ impl BisectorPool {
     /// `i` in slot `i`. The tree counts and the slot cache are valid after the first
     /// [`Cbt::encode_reduction`] + [`Cbt::encode_update`].
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, depth: u32, mesh: &BaseMesh) -> Self {
+        Self::with_shaders(device, queue, &ShaderLibrary::embedded(), label, depth, mesh)
+    }
+
+    /// [`BisectorPool::new`] with the shader sources of `shaders`.
+    pub fn with_shaders(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shaders: &ShaderLibrary,
+        label: &str,
+        depth: u32,
+        mesh: &BaseMesh,
+    ) -> Self {
         let count = mesh.triangles.len() as u32;
         assert_eq!(mesh.neighbors.len() as u32, count);
-        let cbt = Cbt::new(device, label, depth);
+        let cbt = Cbt::with_shaders(device, shaders, label, depth);
         assert!(count <= cbt.capacity(), "base mesh larger than the pool");
 
         let bisectors = device.create_buffer(&wgpu::BufferDescriptor {
@@ -206,13 +233,6 @@ impl BisectorPool {
 
         // ------------------------------------------------------------------ Split kernels
         let base_depth = mesh.depth();
-        let defines = format!("{}\nconst BISECTOR_BASE_DEPTH: u32 = {base_depth}u;", cbt.defines());
-        let module = gpu::create_shader(
-            device,
-            "bisector-split",
-            &[SHADER_CBT, SHADER_CBT_ALLOCATOR, SHADER_BISECTOR, SHADER_BISECTOR_SPLIT, SHADER_BISECTOR_MERGE],
-            &defines,
-        );
         let layout = gpu::bind_group_layout(
             device,
             "BisectorSplitLayout",
@@ -238,16 +258,12 @@ impl BisectorPool {
                 children.as_entire_binding(),
             ],
         );
-        let pipeline = |entry: &str| gpu::compute_pipeline(device, entry, &layout, &module, entry);
+        let defines = format!("{}\nconst BISECTOR_BASE_DEPTH: u32 = {base_depth}u;", cbt.defines());
+        let kernels = Self::build_kernels(device, shaders, &defines, &layout).unwrap_or_else(|e| panic!("{e}"));
 
         let pool = Self {
-            clear_commands_pipeline: pipeline("bisector_clear_commands"),
-            propagate_pipeline: pipeline("bisector_propagate"),
-            decide_pipeline: pipeline("bisector_decide"),
-            allocate_pipeline: pipeline("bisector_allocate"),
-            link_pipeline: pipeline("bisector_link"),
-            merge_decide_pipeline: pipeline("bisector_merge_decide"),
-            merge_apply_pipeline: pipeline("bisector_merge_apply"),
+            kernels,
+            split_layout: layout,
             split_bind_group,
             cbt,
             bisectors,
@@ -265,6 +281,45 @@ impl BisectorPool {
         pool
     }
 
+    fn build_kernels(
+        device: &wgpu::Device,
+        shaders: &ShaderLibrary,
+        defines: &str,
+        layout: &wgpu::BindGroupLayout,
+    ) -> Result<BisectorKernels, String> {
+        let module = gpu::try_create_shader(
+            device,
+            shaders,
+            "bisector-split",
+            &[SHADER_CBT, SHADER_CBT_ALLOCATOR, SHADER_BISECTOR, SHADER_BISECTOR_SPLIT, SHADER_BISECTOR_MERGE],
+            defines,
+        )?;
+        let pipeline = |entry: &str| gpu::compute_pipeline(device, entry, layout, &module, entry);
+        Ok(BisectorKernels {
+            clear_commands: pipeline("bisector_clear_commands"),
+            propagate: pipeline("bisector_propagate"),
+            decide: pipeline("bisector_decide"),
+            allocate: pipeline("bisector_allocate"),
+            link: pipeline("bisector_link"),
+            merge_decide: pipeline("bisector_merge_decide"),
+            merge_apply: pipeline("bisector_merge_apply"),
+        })
+    }
+
+    /// New pipelines (the pool's and its CBT's) from the current sources of `shaders`, for
+    /// [`BisectorPool::set_pipelines`].
+    pub fn create_pipelines(&self, device: &wgpu::Device, shaders: &ShaderLibrary) -> Result<BisectorPipelines, String> {
+        Ok(BisectorPipelines {
+            cbt: self.cbt.create_pipelines(device, shaders)?,
+            kernels: Self::build_kernels(device, shaders, &self.defines(), &self.split_layout)?,
+        })
+    }
+
+    pub fn set_pipelines(&mut self, pipelines: BisectorPipelines) {
+        self.cbt.set_pipelines(pipelines.cbt);
+        self.kernels = pipelines.kernels;
+    }
+
     /// Per-slot `atomic<u32>` command bits (BISECTOR_REQUEST_SPLIT...), indexed by slot.
     pub fn commands(&self) -> &wgpu::Buffer {
         &self.commands
@@ -274,7 +329,7 @@ impl BisectorPool {
     /// requests then accumulate over the rounds of the frame (propagated ones included).
     pub fn encode_clear_commands(&self, pass: &mut wgpu::ComputePass) {
         pass.set_bind_group(0, &self.split_bind_group, &[]);
-        pass.set_pipeline(&self.clear_commands_pipeline);
+        pass.set_pipeline(&self.kernels.clear_commands);
         pass.dispatch_workgroups_indirect(self.cbt.active_dispatch_args(), 0);
     }
 
@@ -283,7 +338,7 @@ impl BisectorPool {
     pub fn encode_split_round(&self, pass: &mut wgpu::ComputePass) {
         pass.push_debug_group("Bisectors::split");
         pass.set_bind_group(0, &self.split_bind_group, &[]);
-        for pipeline in [&self.propagate_pipeline, &self.decide_pipeline, &self.allocate_pipeline, &self.link_pipeline] {
+        for pipeline in [&self.kernels.propagate, &self.kernels.decide, &self.kernels.allocate, &self.kernels.link] {
             pass.set_pipeline(pipeline);
             pass.dispatch_workgroups_indirect(self.cbt.active_dispatch_args(), 0);
         }
@@ -297,7 +352,7 @@ impl BisectorPool {
     pub fn encode_merge_round(&self, pass: &mut wgpu::ComputePass) {
         pass.push_debug_group("Bisectors::merge");
         pass.set_bind_group(0, &self.split_bind_group, &[]);
-        for pipeline in [&self.propagate_pipeline, &self.merge_decide_pipeline, &self.merge_apply_pipeline] {
+        for pipeline in [&self.kernels.propagate, &self.kernels.merge_decide, &self.kernels.merge_apply] {
             pass.set_pipeline(pipeline);
             pass.dispatch_workgroups_indirect(self.cbt.active_dispatch_args(), 0);
         }

@@ -32,6 +32,8 @@ use winit::window::Window;
 use crate::bisector::{BaseMesh, BisectorPool, SHADER_BISECTOR};
 use crate::cbt::{Cbt, SHADER_CBT};
 use crate::gpu::{self, bind_group, bind_group_layout, storage_binding, uniform_binding};
+use crate::shader;
+use crate::shader::{ShaderID, ShaderLibrary};
 
 pub const PLANET_RADIUS: f32 = 8192.0; // in meter
 
@@ -56,18 +58,18 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 // ---------------------------------------------------------------------------------------------
 
 // Shared by both tessellations (shaders/), CBT library constants are in cbt.rs / bisector.rs.
-const SHADER_COMMON: &str = include_str!("../shaders/common.wgsl");
-const SHADER_OCTAHEDRON: &str = include_str!("../shaders/octahedron.wgsl");
-const SHADER_OCTAHEDRON_RENDER: &str = include_str!("../shaders/octahedron_render.wgsl");
+const SHADER_COMMON: ShaderID = shader!("common.wgsl");
+const SHADER_OCTAHEDRON: ShaderID = shader!("octahedron.wgsl");
+const SHADER_OCTAHEDRON_RENDER: ShaderID = shader!("octahedron_render.wgsl");
 // CBT 2020 (shaders/2020/).
-const SHADER_CBT_LEB: &str = include_str!("../shaders/2020/cbt_leb.wgsl");
-const SHADER_LEB: &str = include_str!("../shaders/2020/leb.wgsl");
-const SHADER_CBT_DISPATCHER: &str = include_str!("../shaders/2020/cbt_dispatcher.wgsl");
-const SHADER_CBT_SPLIT: &str = include_str!("../shaders/2020/cbt_split.wgsl");
-const SHADER_OCTAHEDRON_RENDER_LEB: &str = include_str!("../shaders/2020/octahedron_render_leb.wgsl");
+const SHADER_CBT_LEB: ShaderID = shader!("2020/cbt_leb.wgsl");
+const SHADER_LEB: ShaderID = shader!("2020/leb.wgsl");
+const SHADER_CBT_DISPATCHER: ShaderID = shader!("2020/cbt_dispatcher.wgsl");
+const SHADER_CBT_SPLIT: ShaderID = shader!("2020/cbt_split.wgsl");
+const SHADER_OCTAHEDRON_RENDER_LEB: ShaderID = shader!("2020/octahedron_render_leb.wgsl");
 // CBT 2024 (shaders/2024/).
-const SHADER_BISECTOR_CLASSIFY: &str = include_str!("../shaders/2024/bisector_classify.wgsl");
-const SHADER_OCTAHEDRON_RENDER_BISECTOR: &str = include_str!("../shaders/2024/octahedron_render_bisector.wgsl");
+const SHADER_BISECTOR_CLASSIFY: ShaderID = shader!("2024/bisector_classify.wgsl");
+const SHADER_OCTAHEDRON_RENDER_BISECTOR: ShaderID = shader!("2024/octahedron_render_bisector.wgsl");
 
 // ---------------------------------------------------------------------------------------------
 // Uniform buffers (layouts must match the WGSL structs)
@@ -209,17 +211,18 @@ pub struct Renderer {
     config: wgpu::SurfaceConfiguration,
     depth_view: wgpu::TextureView,
 
-    oct_pipeline: wgpu::RenderPipeline,
+    shaders: ShaderLibrary,
+    /// Compiler messages of the last failed shader reload.
+    shader_error: Option<String>,
+    max_mesh_workgroups: u32,
+    layouts: Layouts,
+    pipelines: Pipelines,
+
     oct_bind_group: wgpu::BindGroup,
     bisector_pool: BisectorPool,
-    bisector_pipeline: wgpu::RenderPipeline,
     bisector_bind_group: wgpu::BindGroup,
-    classify_pipeline: wgpu::ComputePipeline,
     classify_bind_group: wgpu::BindGroup,
-    cbt_dispatcher_pipeline: wgpu::ComputePipeline,
     cbt_dispatcher_bind_group: wgpu::BindGroup,
-    cbt_split_pipeline: wgpu::ComputePipeline,
-    cbt_merge_pipeline: wgpu::ComputePipeline,
     cbt_bind_group: wgpu::BindGroup,
     cbt: Cbt,
 
@@ -237,8 +240,29 @@ pub struct Renderer {
     current_subdivision: CbtSubdivision,
 }
 
+/// Bind group layouts the pipelines are built against. They don't change with the shaders, so
+/// the bind groups survive a shader reload.
+struct Layouts {
+    oct: wgpu::BindGroupLayout,
+    bisector: wgpu::BindGroupLayout,
+    classify: wgpu::BindGroupLayout,
+    cbt: wgpu::BindGroupLayout,
+    dispatcher: wgpu::BindGroupLayout,
+}
+
+/// The renderer's own pipelines, rebuilt by [`Renderer::reload_shaders`].
+struct Pipelines {
+    oct: wgpu::RenderPipeline,
+    bisector: wgpu::RenderPipeline,
+    classify: wgpu::ComputePipeline,
+    cbt_dispatcher: wgpu::ComputePipeline,
+    cbt_split: wgpu::ComputePipeline,
+    cbt_merge: wgpu::ComputePipeline,
+}
+
 impl Renderer {
-    pub async fn new(window: Arc<Window>, instance: wgpu::Instance) -> Self {
+    /// `shaders`: where the module sources come from ([`ShaderLibrary::for_build`]).
+    pub async fn new(window: Arc<Window>, instance: wgpu::Instance, shaders: ShaderLibrary) -> Self {
         let size = window.inner_size();
         let surface = instance
             .create_surface(window)
@@ -315,51 +339,10 @@ impl Renderer {
         surface.configure(&device, &config);
         let depth_view = create_depth_target(&device, config.width, config.height);
 
-        // ------------------------------------------------------------------ Shaders
         // The CBT 2020 heap and the CBT 2024 bisector pool have different depths.
-        let leb_defines = format!("const CBT_DEPTH: u32 = {CBT_MAXIMUM_DEPTH}u;");
-        let bisector_pool = BisectorPool::new(&device, &queue, "bisectors", BISECTOR_POOL_DEPTH, &BaseMesh::octahedron());
+        let bisector_pool =
+            BisectorPool::with_shaders(&device, &queue, &shaders, "bisectors", BISECTOR_POOL_DEPTH, &BaseMesh::octahedron());
         log::info!("Bisector pool: {} MiB", bisector_pool.memory_size() >> 20);
-
-        let mesh_defines = format!("const MAX_MESH_WORKGROUPS: u32 = {max_mesh_workgroups}u;");
-        let render_parts = [SHADER_COMMON, SHADER_OCTAHEDRON, SHADER_OCTAHEDRON_RENDER];
-        let oct_module = create_mesh_shader(
-            &device,
-            "octahedron",
-            &[&render_parts[..], &[SHADER_CBT, SHADER_CBT_LEB, SHADER_LEB, SHADER_OCTAHEDRON_RENDER_LEB]].concat(),
-            &format!("{mesh_defines}\n{leb_defines}"),
-        );
-        let bisector_module = create_mesh_shader(
-            &device,
-            "octahedron-bisector",
-            &[&render_parts[..], &[SHADER_CBT, SHADER_BISECTOR, SHADER_OCTAHEDRON_RENDER_BISECTOR]].concat(),
-            &format!("{mesh_defines}\n{}", bisector_pool.defines()),
-        );
-        let classify_module = create_shader(
-            &device,
-            "bisector-classify",
-            &[SHADER_COMMON, SHADER_OCTAHEDRON, SHADER_CBT, SHADER_BISECTOR, SHADER_BISECTOR_CLASSIFY],
-            &format!("{}\nconst BISECTOR_MIN_DEPTH: u32 = {CBT_MINIMUM_DEPTH}u;", bisector_pool.defines()),
-        );
-        let dispatcher_module = create_shader(
-            &device,
-            "cbt-dispatcher",
-            &[SHADER_COMMON, SHADER_CBT, SHADER_CBT_LEB, SHADER_CBT_DISPATCHER],
-            &leb_defines,
-        );
-        let split_parts = [SHADER_COMMON, SHADER_CBT, SHADER_CBT_LEB, SHADER_LEB, SHADER_OCTAHEDRON, SHADER_CBT_SPLIT];
-        let split_module = create_shader(
-            &device,
-            "cbt-split",
-            &split_parts,
-            &format!("{leb_defines}\nconst CBT_SPLIT_PASS: bool = true;"),
-        );
-        let merge_module = create_shader(
-            &device,
-            "cbt-merge",
-            &split_parts,
-            &format!("{leb_defines}\nconst CBT_SPLIT_PASS: bool = false;"),
-        );
 
         // ------------------------------------------------------------------ Buffers
         let uniform = |label: &str, contents: &[u8]| {
@@ -394,7 +377,7 @@ impl Renderer {
 
         // CBT 2020: the bitfield is the triangulation. Initial subdivision: the 2^minDepth
         // triangles of depth minDepth, i.e. one set bit every 2^(maxDepth - minDepth) leaves.
-        let cbt = Cbt::new(&device, "cbtHeap", CBT_MAXIMUM_DEPTH);
+        let cbt = Cbt::with_shaders(&device, &shaders, "cbtHeap", CBT_MAXIMUM_DEPTH);
         let count = 1u32 << CBT_MINIMUM_DEPTH;
         let offset = cbt.capacity() / count;
         cbt.write_bits(&queue, (0..count).map(|i| i * offset));
@@ -457,25 +440,24 @@ impl Renderer {
             ],
         );
 
-        // ------------------------------------------------------------------ Pipelines
-        let oct_pipeline = create_mesh_pipeline(&device, "oct", &oct_layout, &oct_module, config.format);
-        let bisector_pipeline =
-            create_mesh_pipeline(&device, "oct-bisector", &bisector_layout, &bisector_module, config.format);
-
-        let compute_pipeline = |label: &str, layout: &wgpu::BindGroupLayout, module: &wgpu::ShaderModule, entry: &str| {
-            gpu::compute_pipeline(&device, label, layout, module, entry)
+        let layouts = Layouts {
+            oct: oct_layout,
+            bisector: bisector_layout,
+            classify: classify_layout,
+            cbt: cbt_layout,
+            dispatcher: dispatcher_layout,
         };
-        let cbt_dispatcher_pipeline = compute_pipeline("CBTDispatcher", &dispatcher_layout, &dispatcher_module, "cbt_dispatcher");
-        let cbt_split_pipeline = compute_pipeline("CBTSplit", &cbt_layout, &split_module, "cbt_split_and_merge");
-        let classify_pipeline =
-            compute_pipeline("BisectorClassify", &classify_layout, &classify_module, "bisector_classify");
-        let cbt_merge_pipeline = compute_pipeline("CBTMerge", &cbt_layout, &merge_module, "cbt_split_and_merge");
+
+        // ------------------------------------------------------------------ Pipelines
+        let pipelines =
+            Self::build_pipelines(&device, &shaders, &layouts, config.format, max_mesh_workgroups, &bisector_pool.defines())
+                .unwrap_or_else(|e| panic!("{e}"));
 
         // ------------------------------------------------------------------ Bind groups
         let oct_bind_group = bind_group(
             &device,
             "Set",
-            &oct_layout,
+            &layouts.oct,
             &[
                 camera_uniform_buffer.as_entire_binding(),
                 oct_uniform_buffer.as_entire_binding(),
@@ -486,7 +468,7 @@ impl Renderer {
         let bisector_bind_group = bind_group(
             &device,
             "OctBisectorSet",
-            &bisector_layout,
+            &layouts.bisector,
             &[
                 camera_uniform_buffer.as_entire_binding(),
                 oct_uniform_buffer.as_entire_binding(),
@@ -500,7 +482,7 @@ impl Renderer {
         let classify_bind_group = bind_group(
             &device,
             "BisectorClassifySet",
-            &classify_layout,
+            &layouts.classify,
             &[
                 cbt_uniform_buffer.as_entire_binding(),
                 bisector_pool.cbt().heap().as_entire_binding(),
@@ -513,13 +495,13 @@ impl Renderer {
         let cbt_bind_group = bind_group(
             &device,
             "CbtSet",
-            &cbt_layout,
+            &layouts.cbt,
             &[cbt_heap.as_entire_binding(), cbt_uniform_buffer.as_entire_binding()],
         );
         let cbt_dispatcher_bind_group = bind_group(
             &device,
             "CbtDispatcherSet",
-            &dispatcher_layout,
+            &layouts.dispatcher,
             &[
                 cbt_heap.as_entire_binding(),
                 cbt_dispatch_indirect_buffer.as_entire_binding(),
@@ -533,17 +515,16 @@ impl Renderer {
             queue,
             config,
             depth_view,
-            oct_pipeline,
+            shaders,
+            shader_error: None,
+            max_mesh_workgroups,
+            layouts,
+            pipelines,
             oct_bind_group,
             bisector_pool,
-            bisector_pipeline,
             bisector_bind_group,
-            classify_pipeline,
             classify_bind_group,
-            cbt_dispatcher_pipeline,
             cbt_dispatcher_bind_group,
-            cbt_split_pipeline,
-            cbt_merge_pipeline,
             cbt_bind_group,
             cbt,
             camera_uniform_buffer,
@@ -558,6 +539,128 @@ impl Renderer {
             node_count: 0,
             current_subdivision: CbtSubdivision::Split,
         }
+    }
+
+    /// The renderer's pipelines from the current sources of `shaders`.
+    fn build_pipelines(
+        device: &wgpu::Device,
+        shaders: &ShaderLibrary,
+        layouts: &Layouts,
+        format: wgpu::TextureFormat,
+        max_mesh_workgroups: u32,
+        bisector_defines: &str,
+    ) -> Result<Pipelines, String> {
+        let leb_defines = format!("const CBT_DEPTH: u32 = {CBT_MAXIMUM_DEPTH}u;");
+        let mesh_defines = format!("const MAX_MESH_WORKGROUPS: u32 = {max_mesh_workgroups}u;");
+        let render_parts = [SHADER_COMMON, SHADER_OCTAHEDRON, SHADER_OCTAHEDRON_RENDER];
+        let oct_module = create_mesh_shader(
+            device,
+            shaders,
+            "octahedron",
+            &[&render_parts[..], &[SHADER_CBT, SHADER_CBT_LEB, SHADER_LEB, SHADER_OCTAHEDRON_RENDER_LEB]].concat(),
+            &format!("{mesh_defines}\n{leb_defines}"),
+        )?;
+        let bisector_module = create_mesh_shader(
+            device,
+            shaders,
+            "octahedron-bisector",
+            &[&render_parts[..], &[SHADER_CBT, SHADER_BISECTOR, SHADER_OCTAHEDRON_RENDER_BISECTOR]].concat(),
+            &format!("{mesh_defines}\n{bisector_defines}"),
+        )?;
+        let classify_module = create_shader(
+            device,
+            shaders,
+            "bisector-classify",
+            &[SHADER_COMMON, SHADER_OCTAHEDRON, SHADER_CBT, SHADER_BISECTOR, SHADER_BISECTOR_CLASSIFY],
+            &format!("{bisector_defines}\nconst BISECTOR_MIN_DEPTH: u32 = {CBT_MINIMUM_DEPTH}u;"),
+        )?;
+        let dispatcher_module = create_shader(
+            device,
+            shaders,
+            "cbt-dispatcher",
+            &[SHADER_COMMON, SHADER_CBT, SHADER_CBT_LEB, SHADER_CBT_DISPATCHER],
+            &leb_defines,
+        )?;
+        let split_parts = [SHADER_COMMON, SHADER_CBT, SHADER_CBT_LEB, SHADER_LEB, SHADER_OCTAHEDRON, SHADER_CBT_SPLIT];
+        let split_module = create_shader(
+            device,
+            shaders,
+            "cbt-split",
+            &split_parts,
+            &format!("{leb_defines}\nconst CBT_SPLIT_PASS: bool = true;"),
+        )?;
+        let merge_module = create_shader(
+            device,
+            shaders,
+            "cbt-merge",
+            &split_parts,
+            &format!("{leb_defines}\nconst CBT_SPLIT_PASS: bool = false;"),
+        )?;
+
+        let compute_pipeline = |label: &str, layout: &wgpu::BindGroupLayout, module: &wgpu::ShaderModule, entry: &str| {
+            gpu::compute_pipeline(device, label, layout, module, entry)
+        };
+        Ok(Pipelines {
+            oct: create_mesh_pipeline(device, "oct", &layouts.oct, &oct_module, format),
+            bisector: create_mesh_pipeline(device, "oct-bisector", &layouts.bisector, &bisector_module, format),
+            classify: compute_pipeline("BisectorClassify", &layouts.classify, &classify_module, "bisector_classify"),
+            cbt_dispatcher: compute_pipeline("CBTDispatcher", &layouts.dispatcher, &dispatcher_module, "cbt_dispatcher"),
+            cbt_split: compute_pipeline("CBTSplit", &layouts.cbt, &split_module, "cbt_split_and_merge"),
+            cbt_merge: compute_pipeline("CBTMerge", &layouts.cbt, &merge_module, "cbt_split_and_merge"),
+        })
+    }
+
+    /// Re-reads the shader files that changed on disk (all of them if `force`) and rebuilds
+    /// every pipeline: the renderer's, the CBT 2020's and the bisector pool's. All or nothing:
+    /// on a compile or validation error the previous pipelines stay, and the error is kept in
+    /// [`Renderer::shader_error`]. Buffers and bind groups are kept, so the tessellation state
+    /// survives. Does nothing with embedded sources.
+    pub fn reload_shaders(&mut self, force: bool) {
+        if !self.shaders.is_from_disk() {
+            return;
+        }
+        let changed = self.shaders.reload_changed();
+        if changed.is_empty() && !force {
+            return;
+        }
+        let what = if changed.is_empty() { "forced".to_owned() } else { changed.join(", ") };
+        let start = std::time::Instant::now();
+        let result = gpu::try_build(&self.device, || {
+            let pipelines = Self::build_pipelines(
+                &self.device,
+                &self.shaders,
+                &self.layouts,
+                self.config.format,
+                self.max_mesh_workgroups,
+                &self.bisector_pool.defines(),
+            )?;
+            let cbt = self.cbt.create_pipelines(&self.device, &self.shaders)?;
+            let bisector_pool = self.bisector_pool.create_pipelines(&self.device, &self.shaders)?;
+            Ok((pipelines, cbt, bisector_pool))
+        });
+        match result {
+            Ok((pipelines, cbt, bisector_pool)) => {
+                self.pipelines = pipelines;
+                self.cbt.set_pipelines(cbt);
+                self.bisector_pool.set_pipelines(bisector_pool);
+                self.shader_error = None;
+                log::info!("Shaders reloaded ({what}) in {:.0} ms", start.elapsed().as_secs_f64() * 1000.0);
+            }
+            Err(error) => {
+                log::error!("Shader reload ({what}) failed, keeping the previous pipelines:\n{error}");
+                self.shader_error = Some(error);
+            }
+        }
+    }
+
+    /// Compiler messages of the last failed shader reload, until a reload succeeds.
+    pub fn shader_error(&self) -> Option<&str> {
+        self.shader_error.as_deref()
+    }
+
+    /// Whether `path` (from a file watcher) is a shader file one of the modules is made of.
+    pub fn uses_shader_file(&self, path: &std::path::Path) -> bool {
+        self.shaders.find(path).is_some()
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -693,11 +796,11 @@ impl Renderer {
             });
             match settings.tessellation {
                 Tessellation::Leb2020 => {
-                    pass.set_pipeline(&self.oct_pipeline);
+                    pass.set_pipeline(&self.pipelines.oct);
                     pass.set_bind_group(0, &self.oct_bind_group, &[]);
                 }
                 Tessellation::Bisector2024 => {
-                    pass.set_pipeline(&self.bisector_pipeline);
+                    pass.set_pipeline(&self.pipelines.bisector);
                     pass.set_bind_group(0, &self.bisector_bind_group, &[]);
                 }
             }
@@ -744,7 +847,7 @@ impl Renderer {
                 label: Some("CBT::dispatch"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.cbt_dispatcher_pipeline);
+            pass.set_pipeline(&self.pipelines.cbt_dispatcher);
             pass.set_bind_group(0, &self.cbt_dispatcher_bind_group, &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
@@ -755,7 +858,7 @@ impl Renderer {
             });
             if run_split || run_merge {
                 pass.push_debug_group(if run_split { "CBT::split" } else { "CBT::merge" });
-                pass.set_pipeline(if run_split { &self.cbt_split_pipeline } else { &self.cbt_merge_pipeline });
+                pass.set_pipeline(if run_split { &self.pipelines.cbt_split } else { &self.pipelines.cbt_merge });
                 pass.set_bind_group(0, &self.cbt_bind_group, &[]);
                 pass.dispatch_workgroups_indirect(&self.cbt_dispatch_indirect_buffer, 0);
                 pass.pop_debug_group();
@@ -798,7 +901,7 @@ impl Renderer {
                         label: Some(if merge { "Bisectors::merge" } else { "Bisectors::split" }),
                         timestamp_writes: None,
                     });
-                    pass.set_pipeline(&self.classify_pipeline);
+                    pass.set_pipeline(&self.pipelines.classify);
                     pass.set_bind_group(0, &self.classify_bind_group, &[]);
                     pass.dispatch_workgroups_indirect(pool.cbt().active_dispatch_args(), 0);
                     if merge {
@@ -836,14 +939,20 @@ const CBT_MAXIMUM_DEPTH: u32 = {CBT_MAXIMUM_DEPTH}u;
 }
 
 /// Task + mesh + fragment module.
-fn create_mesh_shader(device: &wgpu::Device, label: &str, parts: &[&str], defines: &str) -> wgpu::ShaderModule {
-    let source = gpu::shader_source(parts, &renderer_defines(defines), "enable wgpu_mesh_shader;");
+fn create_mesh_shader(
+    device: &wgpu::Device,
+    shaders: &ShaderLibrary,
+    label: &str,
+    parts: &[ShaderID],
+    defines: &str,
+) -> Result<wgpu::ShaderModule, String> {
+    let source = gpu::ComposedSource::new(shaders, parts, &renderer_defines(defines), "enable wgpu_mesh_shader;");
     // SAFETY: as recommended for mesh shaders, skip runtime checks to avoid the costly
     // zero initialization of the mesh output workgroup memory. Heap indices and slots are in
     // range by construction of the CBT and all loops terminate.
-    gpu::create_checked_shader(device, label, || unsafe {
+    gpu::try_create_module(device, label, &source, |text| unsafe {
         device.create_shader_module_trusted(
-            wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)) },
+            wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(Cow::Owned(text)) },
             wgpu::ShaderRuntimeChecks::unchecked(),
         )
     })
@@ -891,8 +1000,14 @@ fn create_mesh_pipeline(
     })
 }
 
-fn create_shader(device: &wgpu::Device, label: &str, parts: &[&str], defines: &str) -> wgpu::ShaderModule {
-    gpu::create_shader(device, label, parts, &renderer_defines(defines))
+fn create_shader(
+    device: &wgpu::Device,
+    shaders: &ShaderLibrary,
+    label: &str,
+    parts: &[ShaderID],
+    defines: &str,
+) -> Result<wgpu::ShaderModule, String> {
+    gpu::try_create_shader(device, shaders, label, parts, &renderer_defines(defines))
 }
 
 fn create_depth_target(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
